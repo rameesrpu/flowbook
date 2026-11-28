@@ -29,7 +29,14 @@ export type Item =
       values: number[][];
     }
   | { type: 'loop'; count: number; body: Item[] }
-  | { type: 'variants'; fn: FnRef; count: number; variants: { count: number; item: Item }[] };
+  | {
+      type: 'variants';
+      fn: FnRef;
+      count: number;
+      variants: { count: number; item: Item }[];
+      /** Counts were summed by a merge: totals over an enclosing loop, not per iteration. */
+      total?: true;
+    };
 
 type CallItem = Extract<Item, { type: 'call' }>;
 type SignalItem = Extract<Item, { type: 'signal' }>;
@@ -38,6 +45,8 @@ export interface TaskTree {
   ctx: string;
   firstUs: number;
   items: Item[];
+  /** Calls cut by the budget with no kept caller (only at depth 0). */
+  cutCalls?: number;
 }
 
 export interface RefMeta {
@@ -70,6 +79,8 @@ interface TaskState {
   firstUs: number;
   items: Item[];
   stack: Frame[];
+  /** Calls cut by maxDepth with no kept caller (only at maxDepth 0). */
+  cutCalls: number;
 }
 
 function fnOf(e: TraceEvent): FnRef {
@@ -78,13 +89,17 @@ function fnOf(e: TraceEvent): FnRef {
   return fn;
 }
 
-function buildTrees(events: TraceEvent[], maxDepth: number | undefined): TaskTree[] {
+function buildTrees(
+  events: TraceEvent[],
+  maxDepth: number | undefined,
+): { tasks: TaskTree[]; deepest: number } {
   const tasks = new Map<string, TaskState>();
+  let deepest = 0;
   for (const e of events) {
     if (e.kind === 'drop' || e.kind === 'hostmark' || e.ctx === undefined) continue;
     let t = tasks.get(e.ctx);
     if (!t) {
-      t = { ctx: e.ctx, firstUs: e.us ?? 0, items: [], stack: [] };
+      t = { ctx: e.ctx, firstUs: e.us ?? 0, items: [], stack: [], cutCalls: 0 };
       tasks.set(e.ctx, t);
     }
     const kept = (): CallItem | undefined => {
@@ -94,9 +109,11 @@ function buildTrees(events: TraceEvent[], maxDepth: number | undefined): TaskTre
     if (e.kind === 'enter') {
       const fn = fnOf(e);
       const depth = e.depth ?? t.stack.length + 1;
+      deepest = Math.max(deepest, depth);
       if (maxDepth !== undefined && depth > maxDepth) {
         const anc = kept();
         if (anc) anc.cutCalls = (anc.cutCalls ?? 0) + 1;
+        else t.cutCalls++;
         t.stack.push({ key: fnKey(fn) });
         continue;
       }
@@ -129,19 +146,36 @@ function buildTrees(events: TraceEvent[], maxDepth: number | undefined): TaskTre
   const out: TaskTree[] = [];
   for (const t of tasks.values()) {
     for (const f of t.stack) if (f.item) f.item.openAtEnd = true;
-    out.push({ ctx: t.ctx, firstUs: t.firstUs, items: t.items });
+    const tree: TaskTree = { ctx: t.ctx, firstUs: t.firstUs, items: t.items };
+    if (t.cutCalls > 0) tree.cutCalls = t.cutCalls;
+    out.push(tree);
   }
-  return out.sort((a, b) =>
+  out.sort((a, b) =>
     a.firstUs !== b.firstUs ? a.firstUs - b.firstUs : a.ctx < b.ctx ? -1 : a.ctx > b.ctx ? 1 : 0,
   );
+  return { tasks: out, deepest };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Shapes and folding
 
-const shapes = new WeakMap<Item, string>();
+/**
+ * Shape key (built from child shape ids, so O(children)) → small integer id. Reset per
+ * `summarizeRun`, so a long-lived process does not keep every shape it ever saw.
+ */
+let shapeIds = new Map<string, number>();
+let shapes = new WeakMap<Item, number>();
 
-function shape(item: Item): string {
+function intern(key: string): number {
+  let id = shapeIds.get(key);
+  if (id === undefined) {
+    id = shapeIds.size;
+    shapeIds.set(key, id);
+  }
+  return id;
+}
+
+function shape(item: Item): number {
   const cached = shapes.get(item);
   if (cached !== undefined) return cached;
   let s: string;
@@ -159,11 +193,34 @@ function shape(item: Item): string {
       s = `V(${fnKey(item.fn)})`;
       break;
   }
-  shapes.set(item, s);
-  return s;
+  const id = intern(s);
+  shapes.set(item, id);
+  return id;
 }
 
-const clone = (item: Item): Item => structuredClone(item);
+/** Deep copy. */
+function clone(item: Item): Item {
+  let copy: Item;
+  switch (item.type) {
+    case 'call':
+      copy = { ...item, fn: { ...item.fn }, children: item.children.map(clone) };
+      break;
+    case 'signal':
+      copy = { ...item, argNames: [...item.argNames], values: item.values.map((v) => [...v]) };
+      break;
+    case 'loop':
+      copy = { ...item, body: item.body.map(clone) };
+      break;
+    case 'variants':
+      copy = {
+        ...item,
+        fn: { ...item.fn },
+        variants: item.variants.map((v) => ({ count: v.count, item: clone(v.item) })),
+      };
+      break;
+  }
+  return copy;
+}
 
 /** Merges `src` into `dst`; both have the same shape. Signal values are concatenated. */
 function merge(dst: Item, src: Item): void {
@@ -174,6 +231,7 @@ function merge(dst: Item, src: Item): void {
   } else if (dst.type === 'loop' && src.type === 'loop') {
     dst.body.forEach((c, i) => merge(c, src.body[i]!));
   } else if (dst.type === 'variants' && src.type === 'variants') {
+    dst.total = true;
     dst.count += src.count;
     for (const v of src.variants) {
       const same = dst.variants.find((d) => shape(d.item) === shape(v.item));
@@ -248,7 +306,7 @@ function variants(list: Item[]): Item[] {
     const run = units.slice(i, j) as FnUnit[];
     if (u && run.length >= 2 && new Set(run.map((r) => shape(r.call))).size >= 2) {
       const entries: { count: number; item: Item }[] = [];
-      const byShape = new Map<string, { count: number; item: Item }>();
+      const byShape = new Map<number, { count: number; item: Item }>();
       for (const r of run) {
         const s = shape(r.call);
         const have = byShape.get(s);
@@ -295,7 +353,17 @@ export function summarizeRun(
   events: TraceEvent[],
   opts: { instances: InstanceRecord[]; maxDepth?: number },
 ): TaskTree[] {
-  return buildTrees(events, opts.maxDepth).map((t) => ({ ...t, items: foldList(t.items) }));
+  return summarize(events, opts.maxDepth).tasks;
+}
+
+function summarize(
+  events: TraceEvent[],
+  maxDepth: number | undefined,
+): { tasks: TaskTree[]; deepest: number } {
+  shapeIds = new Map();
+  shapes = new WeakMap();
+  const { tasks, deepest } = buildTrees(events, maxDepth);
+  return { tasks: tasks.map((t) => ({ ...t, items: foldList(t.items) })), deepest };
 }
 
 function itemSteps(item: Item): number {
@@ -312,21 +380,18 @@ function itemSteps(item: Item): number {
 }
 
 export function countSteps(tasks: TaskTree[]): number {
-  return tasks.reduce((n, t) => n + t.items.reduce((m, i) => m + itemSteps(i), 0), 0);
+  return tasks.reduce(
+    (n, t) => n + (t.cutCalls ? 1 : 0) + t.items.reduce((m, i) => m + itemSteps(i), 0),
+    0,
+  );
 }
 
 export function summarizeWithBudget(
   events: TraceEvent[],
   opts: { instances: InstanceRecord[]; maxSteps: number },
 ): { tasks: TaskTree[]; cutDepth?: number } {
-  const full = summarizeRun(events, { instances: opts.instances });
+  const { tasks: full, deepest } = summarize(events, undefined);
   if (countSteps(full) <= opts.maxSteps) return { tasks: full };
-  let deepest = 0;
-  for (const e of events) {
-    if (e.kind === 'enter' && e.ctx !== undefined && e.depth !== undefined) {
-      deepest = Math.max(deepest, e.depth);
-    }
-  }
   if (deepest === 0) return { tasks: full };
   for (let d = deepest - 1; ; d--) {
     const tasks = summarizeRun(events, { instances: opts.instances, maxDepth: d });
@@ -362,10 +427,16 @@ function callLabel(c: CallItem): string {
 }
 
 const loopLabel = (count: number): string => `×${count}`;
-const variantsLabel = (v: Extract<Item, { type: 'variants' }>): string =>
-  `${v.fn.name} ×${v.count}, ${v.variants.length} variants, order not kept`;
-const variantLabel = (i: number, count: number): string => `variant ${i}: ×${count}`;
+type VariantsItem = Extract<Item, { type: 'variants' }>;
+/** `in total` when the counts were summed over the iterations of an enclosing loop. */
+const inTotal = (v: VariantsItem): string => (v.total ? ' in total' : '');
+const variantsLabel = (v: VariantsItem): string =>
+  `${v.fn.name} ×${v.count}${inTotal(v)}, ${v.variants.length} variants, order not kept`;
+const variantLabel = (v: VariantsItem, i: number): string =>
+  `variant ${i + 1}: ×${v.variants[i]!.count}${inTotal(v)}`;
 const parLabel = (ctx: string): string => `task ${ctx}`;
+/** Self-step on a task node whose calls were all cut by the budget. */
+const taskCutLabel = (ctx: string, n: number): string => `task ${ctx} (+${n} calls below)`;
 
 export function renderText(
   tasks: TaskTree[],
@@ -389,7 +460,7 @@ export function renderText(
       case 'variants':
         lines.push(pad(level) + variantsLabel(item));
         item.variants.forEach((v, i) => {
-          lines.push(pad(level + 1) + variantLabel(i + 1, v.count));
+          lines.push(pad(level + 1) + variantLabel(item, i));
           walk(v.item, level + 2);
         });
         break;
@@ -398,6 +469,8 @@ export function renderText(
   for (const t of tasks) {
     if (opts.ctx !== undefined && t.ctx !== opts.ctx) continue;
     lines.push(parLabel(t.ctx));
+    const cut = t.cutCalls;
+    if (cut) lines.push(pad(1) + taskCutLabel(t.ctx, cut));
     for (const item of t.items) walk(item, 1);
   }
   return lines;
@@ -437,22 +510,36 @@ function functionsInOrder(tasks: TaskTree[]): FnRef[] {
   return [...seen.values()];
 }
 
-function functionIds(fns: FnRef[]): Map<string, string> {
+/** Gives out ids once; a taken id gets `-2`, `-3`, … in first-use order. */
+function idAllocator(): (id: string) => string {
+  const used = new Set<string>();
+  return (id) => {
+    let out = id;
+    for (let n = 2; used.has(out); n++) out = `${id}-${n}`;
+    used.add(out);
+    return out;
+  };
+}
+
+function functionIds(fns: FnRef[], unique: (id: string) => string): Map<string, string> {
   const byName = new Map<string, number>();
   for (const f of fns) byName.set(f.name, (byName.get(f.name) ?? 0) + 1);
+  const bases = new Map<string, number>();
   const ids = new Map<string, string>();
-  const used = new Set<string>();
-  for (const f of fns) {
-    let id = nameId(f.name);
-    if (byName.get(f.name)! > 1) {
-      const file = f.anchor?.file;
-      id = `${id}${DUP_SEP}${file ? refSlug(baseName(file)) : 'unresolved'}`;
-      // Same name and same file base in two directories: fall back to the whole path.
-      if (used.has(id) && file) id = `${nameId(f.name)}${DUP_SEP}${refSlug(file)}`;
-    }
-    used.add(id);
-    ids.set(fnKey(f), id);
-  }
+  const want = fns.map((f) => {
+    if (byName.get(f.name)! < 2) return nameId(f.name);
+    const file = f.anchor?.file;
+    const id = `${nameId(f.name)}${DUP_SEP}${file ? refSlug(baseName(file)) : 'unresolved'}`;
+    bases.set(id, (bases.get(id) ?? 0) + 1);
+    return id;
+  });
+  fns.forEach((f, i) => {
+    let id = want[i]!;
+    // Same name and same file base in two directories: use the whole path.
+    const file = f.anchor?.file;
+    if (bases.get(id)! > 1 && file) id = `${nameId(f.name)}${DUP_SEP}${refSlug(file)}`;
+    ids.set(fnKey(f), unique(id));
+  });
   return ids;
 }
 
@@ -461,8 +548,10 @@ export function toFlowRecords(
   meta: RefMeta,
   instances: InstanceRecord[],
 ): FlowFileRecord[] {
+  const unique = idAllocator();
+  const taskIds = tasks.map((t) => unique(`task.${refSlug(t.ctx)}`));
   const fns = functionsInOrder(tasks);
-  const fnIds = functionIds(fns);
+  const fnIds = functionIds(fns, unique);
   const idOf = (fn: FnRef): string => fnIds.get(fnKey(fn))!;
 
   const steps: StepRecord[] = [];
@@ -502,7 +591,7 @@ export function toFlowRecords(
       case 'variants':
         openBlock('loop', variantsLabel(item));
         item.variants.forEach((v, i) => {
-          openBlock('loop', variantLabel(i + 1, v.count));
+          openBlock('loop', variantLabel(item, i));
           emit(v.item, parent);
           closeBlock();
         });
@@ -512,14 +601,16 @@ export function toFlowRecords(
   };
 
   const taskNodes: NodeRecord[] = [];
-  for (const t of tasks) {
-    if (t.items.length === 0) continue;
-    const id = `task.${refSlug(t.ctx)}`;
+  tasks.forEach((t, i) => {
+    const cut = t.cutCalls;
+    if (t.items.length === 0 && !cut) return;
+    const id = taskIds[i]!;
     taskNodes.push({ kind: 'node', id, title: parLabel(t.ctx) });
     openBlock('par', parLabel(t.ctx));
+    if (cut) step(id, id, taskCutLabel(t.ctx, cut), 'signal');
     for (const item of t.items) emit(item, id);
     closeBlock();
-  }
+  });
 
   const fnNodes: NodeRecord[] = fns.map((f) => {
     const node: NodeRecord = { kind: 'node', id: idOf(f), title: f.name };

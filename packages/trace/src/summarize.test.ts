@@ -12,6 +12,7 @@ import {
   toFlowRecords,
   type Item,
   type RefMeta,
+  type TaskTree,
 } from './summarize.js';
 
 let clock = 0;
@@ -261,18 +262,128 @@ describe('summarizeRun', () => {
       '      deep v=7',
     ]);
 
+    // Without depth on the events, the deepest level comes from the call stack.
+    const noDepth = events.map((e) => {
+      const copy = { ...e };
+      delete copy.depth;
+      return copy;
+    });
+    const nd = summarizeWithBudget(noDepth, { instances: [], maxSteps: 4 });
+    expect(nd.cutDepth).toBe(2);
+    expect(renderText(nd.tasks, { instances: [] })).toEqual(renderText(tasks, { instances: [] }));
+
     const fits = summarizeWithBudget(events, { instances: [], maxSteps: 5 });
     expect(fits.cutDepth).toBeUndefined();
 
     const zero = summarizeWithBudget(events, { instances: [], maxSteps: 1 });
     expect(zero.cutDepth).toBe(0);
-    expect(renderText(zero.tasks, { instances: [] })).toEqual(['task t', '  deep v=7']);
+    expect(renderText(zero.tasks, { instances: [] })).toEqual([
+      'task t',
+      '  task t (+4 calls below)',
+      '  deep v=7',
+    ]);
+    expect(countSteps(zero.tasks)).toBe(2);
+  });
+
+  it('a task whose calls are all cut keeps its node, par and a cut step', () => {
+    const events = [
+      ...call('t1', 'a', 1, [call('t1', 'b', 2)]),
+      ...call('t2', 'c', 1, [call('t2', 'd', 2)]),
+    ];
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 1 });
+    expect(cutDepth).toBe(0);
+    expect(countSteps(tasks)).toBe(2);
+    const recs = toFlowRecords(tasks, { test: 'cut', reference, cutDepth }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'node').map((n) => n.id)).toEqual(['task.t1', 'task.t2']);
+    expect(
+      recs.filter((r) => r.kind === 'step').map((s) => [s.from, s.to, s.type, s.label]),
+    ).toEqual([
+      ['task.t1', 'task.t1', 'signal', 'task t1 (+2 calls below)'],
+      ['task.t2', 'task.t2', 'signal', 'task t2 (+2 calls below)'],
+    ]);
+    expect(recs.filter((r) => r.kind === 'block').map((b) => [b.type, b.label, b.steps])).toEqual([
+      ['par', 'task t1', ['s1']],
+      ['par', 'task t2', ['s2']],
+    ]);
+    expect((recs[0] as { entry?: string }).entry).toBe('task.t1');
+  });
+
+  it('refolds a loop body', () => {
+    const kids: TraceEvent[][] = [];
+    for (let i = 0; i < 2; i++) for (const f of ['a', 'a', 'b']) kids.push(call('t', f, 2));
+    const tasks = summarizeRun(call('t', 'root', 1, kids), { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      ×2',
+      '        a',
+      '      b',
+    ]);
+  });
+
+  it('variants merged over loop iterations are labelled as totals', () => {
+    const step = (f: string): TraceEvent[] => call('t', 'step', 3, [call('t', f, 4)]);
+    const events = call('t', 'root', 1, [
+      call('t', 'handle', 2, [step('x'), step('y')]),
+      call('t', 'handle', 2, [step('x'), step('x'), step('y')]),
+    ]);
+    const tasks = summarizeRun(events, { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      handle',
+      '        step ×5 in total, 2 variants, order not kept',
+      '          variant 1: ×3 in total',
+      '            step',
+      '              x',
+      '          variant 2: ×2 in total',
+      '            step',
+      '              y',
+    ]);
+    const recs = toFlowRecords(tasks, { test: 'v', reference }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'block').map((b) => b.label)).toEqual([
+      'task t',
+      '×2',
+      'step ×5 in total, 2 variants, order not kept',
+      'variant 1: ×3 in total',
+      'variant 2: ×2 in total',
+    ]);
   });
 
   it('countSteps counts loop and variant contents once', () => {
     const tasks = summarizeRun(appRun(), { instances });
     // app_task, app_kind, req_post, stack_post, mbox_post
     expect(countSteps(tasks)).toBe(5);
+  });
+});
+
+describe('JSON round-trip', () => {
+  it('keeps totals and task cuts', () => {
+    const step = (f: string): TraceEvent[] => call('v', 'step', 3, [call('v', f, 4)]);
+    const events = [
+      ...call('v', 'root', 1, [
+        call('v', 'handle', 2, [step('x'), step('y')]),
+        call('v', 'handle', 2, [step('x'), step('x'), step('y')]),
+      ]),
+      ...call('c', 'a', 1, [call('c', 'b', 2)]),
+    ];
+    const totalTasks = summarizeRun(events, { instances: [] });
+    const cutTasks = summarizeRun(events, { instances: [], maxDepth: 0 });
+    const tasks = [totalTasks[0]!, cutTasks[1]!];
+    expect(tasks[1]!.cutCalls).toBe(2);
+    const lines = renderText(tasks, { instances: [] });
+    expect(lines).toContain('        step ×5 in total, 2 variants, order not kept');
+    expect(lines).toContain('  task c (+2 calls below)');
+    const copy = JSON.parse(JSON.stringify(tasks)) as TaskTree[];
+    expect(renderText(copy, { instances: [] })).toEqual(lines);
+    expect(countSteps(copy)).toBe(countSteps(tasks));
+    expect(JSON.stringify(toFlowRecords(copy, { test: 'j', reference }, []))).toBe(
+      JSON.stringify(toFlowRecords(tasks, { test: 'j', reference }, [])),
+    );
   });
 });
 
@@ -381,6 +492,26 @@ describe('toFlowRecords', () => {
       / Calls deeper than level 2 are folded into their callers\.$/,
     );
     expect(validate(recs)).toEqual([]);
+  });
+});
+
+describe('node ids', () => {
+  it('suffixes ids that slug alike', () => {
+    const events = [
+      ...call('Tmr Svc', 'operator+', 1),
+      ...call('Tmr-Svc', 'operator-', 1),
+      ...call('Tmr-Svc', '_start', 1),
+    ];
+    const tasks = summarizeRun(events, { instances: [] });
+    const recs = toFlowRecords(tasks, { test: 'ids', reference }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'node').map((n) => [n.id, n.title])).toEqual([
+      ['task.Tmr-Svc', 'task Tmr Svc'],
+      ['task.Tmr-Svc-2', 'task Tmr-Svc'],
+      ['operator-', 'operator+'],
+      ['operator--2', 'operator-'],
+      ['fn._start', '_start'],
+    ]);
   });
 });
 
