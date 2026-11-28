@@ -12,15 +12,14 @@ How to use it:
   **waiting on the user**.
 - Keep entries one or two lines. Detail belongs in the design doc, the plan or the commit.
 
-## Current state (2026-11-28, session 4)
+## Current state (2026-11-28, session 5)
 
-- Direction changed: Flowbook's main purpose is code intelligence for agents. Umbrella design
-  `docs/superpowers/specs/2026-11-28-code-intelligence-design.md` approved by the user, on branch
-  `design-3-code-intelligence` (not pushed). Pieces P1–P7 in the roadmap.
-- P1 design `docs/superpowers/specs/2026-11-28-trace-library-design.md` and plan
-  `docs/superpowers/plans/2026-11-28-trace-library.md` approved (2026-11-28).
-- Next: build P1 subagent-driven (user's choice) on `design-3-code-intelligence`; then the
-  hardware check with the user.
+- P1 (trace library and capture format) built subagent-driven on `design-3-code-intelligence`
+  (not pushed): `clib/fbtrace` (library, `fbtrace-drain`, FORMAT.md, porting README),
+  `packages/trace` (ELF reader, capture parser, decode), `flowbook trace decode`,
+  `fixtures/trace-sample` with end-to-end tests in CI. Final review on Fable; its fix wave and one
+  follow-up round are in. Full CI sequence green.
+- Next: the hardware check with the user (see Design 3 / P1 below), then the P2 plan.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -32,6 +31,9 @@ How to use it:
       `ccr-576e715a-wiy3tf` are kept; delete them when the user says so.
 - [x] Push `main` (design 2 merge) to `origin`; merged branches deleted (user, 2026-11-22).
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
+- [ ] Push `design-3-code-intelligence` and merge into `main` (P1 done; waits for the user).
+- [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
+      without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
 - [ ] Publishing name (npm `flowbook` / `flowbook-cli` are taken) — only needed before release.
 
 ## Design 1 — Connection points and the editor jump (done)
@@ -179,3 +181,53 @@ Open points:
 
 - [x] P1 brainstorm: shared memory to a Linux core as main transport; design + plan written.
 - [ ] Consider a first cut of P6 (MCP + clangd over existing knowledge) in parallel after P1's design.
+
+### P1 — Trace library and capture format (built 2026-11-28)
+
+Design `docs/superpowers/specs/2026-11-28-trace-library-design.md`, plan
+`docs/superpowers/plans/2026-11-28-trace-library.md`. Capture format v1 in `clib/fbtrace/FORMAT.md`.
+
+Rulings (build):
+
+1. `fbtrace_init` resets all library state; port hooks run only under lock + busy guard.
+2. Final order is lock → busy (recursion guard only) → write → clear busy → unlock. The first
+   order (busy before lock) lost every ISR pending at unlock (final review C1). An instrumented
+   `lock`/`unlock` is detected at init (returns -2), not tolerated. Cost: init must run before
+   other contexts trace; a live re-init with instrumented ISRs pending can misreport -2.
+3. Every skipped or ring-full record is counted in the ring's `dropped`; the drain writes
+   `dropped <n>` hostmarks at file start and at cut/stop, and decode takes the max of drop
+   records, ring field and hostmark delta. Cost: a restart with a higher total can undercount.
+4. No read-modify-write atomics on ring memory; `FBTRACE_NO_ATOMICS` makes the busy/skip counters
+   plain too (single core, masking lock). Cost: concurrent multi-core producers are skipped and
+   counted (one instance per core later).
+5. Ring header `reserved[0]` is a generation counter; the drain resyncs on a target re-init.
+   Cost: a narrow stale-tail race remains, self-healing.
+6. Drain copies with aligned 32-bit reads; `--offset` must be 4-aligned. Minimum ring
+   32 + 2 × 96 bytes.
+7. `cost_ticks` times full writes (lock, hooks, copy into the ring) at init.
+8. Decode supports non-PIE ELF only and warns on `ET_DYN` (`--strict` fails). Fixture links
+   `-no-pie`.
+9. Globals never anchor to a same-named static; the build id compares on the first 40 bytes.
+10. `records`/`contexts` in the summary count emitted event kinds only (not `ctx`/header).
+11. Explicit `--compile-commands` to a missing file is an error; absent → defaults → all sources
+    with a warning.
+12. Fingerprints ignore any `FB_[A-Z0-9_]+(...)` statement (spec default). Cost: an unrelated
+    `FB_*` macro hides changes from staleness.
+13. `fixtures/trace-sample/.flowbook` holds config + instance only; rules and machines join in P2.
+    Cost: spec deviation, small.
+14. Reviews: task reviewers on Tasks 1, 4, 7 (each needed one fix round); Tasks 3, 4, 5, 6, 7, 8
+    partly run in parallel on disjoint files; final review on Fable plus one extra targeted round
+    for an exclusive-access regression the fix wave introduced. Cost: tokens.
+15. An ESP32 on USB was offered for UART tests; no ESP-IDF toolchain installed, not used.
+
+Open points:
+
+- [ ] Hardware check (waiting on the user).
+- [ ] Optional: UART byte-stream smoke test on a spare board (ESP32 offered) once a toolchain is set up.
+- [ ] Sync hostmark paired with the newest device timestamp (P4).
+- [ ] Deferred minors: varint 10th-byte range, ring-dump detection by magic only, overrun test
+      gaps; duplicate arg names, re-init time base, contexts merged by name, header addr size vs
+      ELF, quotes in `FB_EVENT` args, relative `directory` in compile_commands; `FB_EVENT` 13+
+      args; re-init with a different port struct; a skip after the last fold of a run stays
+      uncounted until the next record; a reboot finished between drain polls with generation 1
+      is missed (restart the drain after a reboot).
