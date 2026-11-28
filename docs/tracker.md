@@ -15,12 +15,12 @@ How to use it:
 ## Current state (2026-11-29, session 6)
 
 - P2 (trace import and reference flows) built subagent-driven on `design-3-p2-reference-flows`
-  (not pushed): capture store + `run.json` manifests, SQLite index under `.flowbook/cache`,
+  (merged into `main` and pushed, `57cdb19`): capture store + `run.json` manifests, SQLite index under `.flowbook/cache`,
   summarizer (per-task call trees, loop folding, 300-step budget), `flowbook trace import / runs /
 show / promote`, `reference` record in the flow schema, `check` evidence warning,
   `fixtures/trace-sample` harness + checked-in `ref.requests-50`. Final review on Fable, one fix
   wave, scoped re-review. Full CI sequence green.
-- Next: push/merge approval (user); P2 hardware check alongside the P1 one; decide fold rule for
+- Next: P2 hardware check alongside the P1 one; decide fold rule for
   inline dispatch loops (P2 open point) before the P3 brainstorm.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
@@ -34,7 +34,7 @@ show / promote`, `reference` record in the flow schema, `check` evidence warning
 - [x] Push `main` (design 2 merge) to `origin`; merged branches deleted (user, 2026-11-22).
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
 - [x] Push `design-3-code-intelligence` and merge into `main` (user, 2026-11-28; `d47e1b9`).
-- [ ] Push `design-3-p2-reference-flows` and merge into `main`.
+- [x] Push `design-3-p2-reference-flows` and merge into `main` (user, 2026-11-29; `57cdb19`).
 - [ ] P2 hardware check (list under P2 open points), with the P1 one.
 - [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
       without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
