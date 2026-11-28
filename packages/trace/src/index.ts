@@ -6,3 +6,4 @@ export { parseCapture, type CaptureRecord, type ParsedCapture } from './capture.
 export { decode, type DecodeInput, type DecodeSummary, type TraceEvent } from './decode.js';
 export { compiledFiles, functionAnchors, type AnchorResult, type FnAnchor } from './anchors.js';
 export { listRunDirs, readRun, resolveStore, RunManifest, type StoredRun } from './store.js';
+export { INDEX_SCHEMA_VERSION, TraceIndex, type RunRow } from './db.js';
