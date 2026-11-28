@@ -21,7 +21,16 @@ extern "C" {
 #define FBTRACE_ISR ((uintptr_t)-1)
 #define FBTRACE_MAX_FRAME 96
 
-/* Target-specific hooks. timestamp is required; the rest are optional. */
+/*
+ * Target-specific hooks. timestamp is required; the rest are optional.
+ *
+ * Hooks must not be instrumented (build them without -finstrument-functions
+ * or mark them __attribute__((no_instrument_function))). The library holds a
+ * single busy flag while it runs: a record made while it is held (by a hook
+ * that is instrumented anyway, an ISR that preempts the library, or another
+ * core) is skipped and counted as a drop, so it never recurses or corrupts
+ * the ring. lock/unlock should mask interrupts so ISR records are not lost.
+ */
 struct fbtrace_port {
   uint64_t (*timestamp)(void);
   uint32_t clock_hz;
@@ -46,7 +55,8 @@ struct fbtrace_ring {
 
 extern const char fbtrace_build_id[]; /* defined by the user's build */
 
-int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_port *port); /* 0 or -1 */
+/* mem: 4-byte aligned, at least 32 + FBTRACE_MAX_FRAME bytes. Returns 0 or -1. */
+int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_port *port);
 void fbtrace_enable(uint32_t mask); /* default after init: FBTRACE_ALL */
 void fbtrace_header(void);          /* (re-)emit the header record */
 void fbtrace_event_(const struct fbtrace_desc *d, unsigned n, uint32_t a0, uint32_t a1,
@@ -65,9 +75,16 @@ void __cyg_profile_func_exit(void *fn, void *site) __attribute__((no_instrument_
 
 #else
 
-/* Number of arguments after the event name (0-4). */
-#define FB__PICK(_0, _1, _2, _3, _4, n, ...) n
-#define FB__NARGS(...) FB__PICK(__VA_ARGS__, 4u, 3u, 2u, 1u, 0u, _)
+/*
+ * Number of arguments after the event name (0-4). 5 to 12 arguments expand
+ * to the undeclared FB__TOO_MANY_ARGS_max_4, a compile-time error.
+ */
+#define FB__PICK(_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, n, ...) n
+#define FB__NARGS(...)                                                                    \
+  FB__PICK(__VA_ARGS__, FB__TOO_MANY_ARGS_max_4, FB__TOO_MANY_ARGS_max_4,                 \
+           FB__TOO_MANY_ARGS_max_4, FB__TOO_MANY_ARGS_max_4, FB__TOO_MANY_ARGS_max_4,     \
+           FB__TOO_MANY_ARGS_max_4, FB__TOO_MANY_ARGS_max_4, FB__TOO_MANY_ARGS_max_4, 4u, \
+           3u, 2u, 1u, 0u, _)
 /* The four argument slots after the name, padded with zeros. */
 #define FB__ARGS4(name, a0, a1, a2, a3, ...) \
   (uint32_t)(a0), (uint32_t)(a1), (uint32_t)(a2), (uint32_t)(a3)

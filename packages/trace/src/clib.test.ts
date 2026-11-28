@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ const CFLAGS = ['-std=c99', '-Wall', '-Wextra', '-Werror', '-I', CLIB];
 
 const TESTS = [
   'header_first',
+  'init_args',
   'enter_exit',
   'event_args',
   'event_zero_args',
@@ -19,6 +20,8 @@ const TESTS = [
   'ctx_table_full',
   'enable_mask',
   'recursion_guard',
+  'instrumented_lock',
+  'skip_counted',
   'disabled_macros',
 ];
 
@@ -29,9 +32,27 @@ function gcc(args: string[]): void {
   execFileSync('gcc', [...CFLAGS, ...args], { stdio: 'pipe' });
 }
 
+function requireGcc(): void {
+  if (spawnSync('gcc', ['--version']).error) throw new Error('gcc not found');
+}
+
 describe('fbtrace C library', () => {
+  it('rejects FB_EVENT with more than 4 arguments at compile time', () => {
+    requireGcc();
+    const src = join(tmp, 'too_many.c');
+    writeFileSync(
+      src,
+      '#include "fbtrace.h"\nvoid f(void);\nvoid f(void) { FB_EVENT(ev, 1u, 2u, 3u, 4u, 5u); }\n',
+    );
+    const run = spawnSync('gcc', [...CFLAGS, '-c', src, '-o', join(tmp, 'too_many.o')], {
+      encoding: 'utf8',
+    });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain('FB__TOO_MANY_ARGS_max_4');
+  });
+
   it('compiles and passes its C unit tests', () => {
-    if (spawnSync('gcc', ['--version']).error) throw new Error('gcc not found');
+    requireGcc();
 
     const units: [string, string[]][] = [
       ['fbtrace.c', []],

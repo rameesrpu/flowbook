@@ -65,7 +65,8 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
 - **ctx**: the context id (see above). A `ctx` record announces a task id the first time a task
   handle is seen, before the record that uses it. `254` (interrupt) and `255` (other) are never
   announced. If the `ctx` record cannot be written (ring full), the record that needed it uses
-  `255` and the handle is announced on a later attempt.
+  `255` and the handle is announced on a later attempt. The lost `ctx` record itself counts as one
+  dropped record.
 - **handle**: the port's context value for the task (for example a task control block address).
 - **name**: the port's `context_name(handle)`, or empty when the hook is not set.
 - **t**: absolute timestamp (see above). For `drop` it is the time of the record that ended the
@@ -77,20 +78,30 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
   `func` is `__func__`. A decoder reads them from the ELF.
 - **arg**: an event argument, a `uint32_t`.
 - **count**: the number of records dropped since the previous `drop` record (or since the ring was
-  initialised). The ring's `dropped` field holds the running total.
+  initialised). The ring's `dropped` field holds the running total. Counts are records, not user
+  events: a lost `ctx` announcement and a record skipped while the library was busy (see below)
+  each count as one.
 - **host_ns**, **text** (`hostmark`): written by the host-side drain, never by the target:
   host wall-clock time in nanoseconds since the Unix epoch, and a free-form label.
 
 ### Ring protocol
 
-- `fbtrace_init` uses the largest power of two that is ≤ `mem_bytes - 32` as `size`, zeroes the
-  header, writes `magic` last (release) and then writes a `header` record. The header can be
-  re-emitted with `fbtrace_header()` (for example after a reader attaches).
+- `fbtrace_init` needs at least `32 + FBTRACE_MAX_FRAME` bytes of 4-byte aligned memory (else it
+  returns -1). It uses the largest power of two that is ≤ `mem_bytes - 32` as `size` (so at least
+  64), zeroes the header, writes `magic` last (release) and then writes the `header` record, which
+  is always the first record in the ring. The header can be re-emitted with `fbtrace_header()`
+  (for example after a reader attaches).
 - The target is the only writer of `head` and `dropped`; the reader is the only writer of `tail`.
   Free space is `size - (head - tail)` in `uint32_t` arithmetic.
 - A record is written whole or not at all. When it does not fit, `dropped` is incremented and the
   record is lost. The next record that fits is preceded by a `drop` record with the count of
   records lost in between, and both must fit for either to be written.
+- The library claims a single busy flag (atomic exchange) before it calls any port hook, then
+  takes the port lock. A record made while the flag is held — by a port hook that is itself
+  instrumented, by an ISR that preempts the library without a lock, or by another core — is
+  skipped and counted; the next writer adds the skips to `dropped` and reports them in its `drop`
+  record. Port hooks should not be instrumented; if they are, their own enter/exit calls show up
+  as drops rather than recursing.
 - The writer copies the frame bytes (wrapping at the end of `data`) and then publishes them with a
   release store to `head`. The reader loads `head` with acquire, copies `head - tail` bytes and
   publishes the new `tail` with release.

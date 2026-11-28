@@ -13,6 +13,9 @@
 /* Provided by the other test translation units. */
 uint64_t inst_timestamp(void);
 int inst_work(int x);
+uint32_t inst_lock(void);
+void inst_unlock(uint32_t state);
+extern int inst_lock_depth, inst_lock_calls, inst_unlock_calls;
 int disabled_emit(void);
 
 const char fbtrace_build_id[] = "test-build-1";
@@ -46,6 +49,22 @@ static const struct fbtrace_port port = {
 
 static const struct fbtrace_port inst_port = {
     inst_timestamp, 1000000u, fake_context, fake_context_name, 0, 0};
+
+static const struct fbtrace_port inst_lock_port = {
+    fake_timestamp, 1000000u, fake_context, fake_context_name, inst_lock, inst_unlock};
+
+/* A context hook that records an event re-entrantly once when armed. */
+static int reenter_armed;
+static uintptr_t reentrant_context(void) {
+  if (reenter_armed) {
+    reenter_armed = 0;
+    FB_EVENT(ev_inner, 1u);
+  }
+  return cur_ctx;
+}
+
+static const struct fbtrace_port reentrant_port = {
+    fake_timestamp, 1000000u, reentrant_context, fake_context_name, 0, 0};
 
 /* 32-byte ring header + up to 8 KiB of data, 8-byte aligned. */
 static uint64_t mem_words[(32 + 8192) / 8];
@@ -172,7 +191,9 @@ static void test_header_first(void) {
   CHECK(fr.f[0] == 1);
   CHECK(fr.f[1] == sizeof(void *));
   CHECK(fr.f[2] == 1000000u);
-  CHECK(fr.f[4] >= 1000); /* t0 from the fake clock */
+  /* The fake clock gives 1000 and 1001 around the 32 encodings, then t0. */
+  CHECK(fr.f[3] == 0); /* cost_ticks = (1001 - 1000) / 32 */
+  CHECK(fr.f[4] == 1002);
   CHECK(fr.slen == strlen(fbtrace_build_id));
   CHECK(memcmp(fr.str, fbtrace_build_id, fr.slen) == 0);
   CHECK(!next_frame(&fr));
@@ -234,11 +255,22 @@ static void test_event_zero_args(void) {
   CHECK(!next_frame(&fr));
 }
 
+static void test_init_args(void) {
+  static uint64_t small[(32 + FBTRACE_MAX_FRAME) / 8 + 1];
+  struct fbtrace_ring *const small_ring = (struct fbtrace_ring *)(void *)small;
+  CHECK(fbtrace_init(0, 1024, &port) == -1);
+  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME, 0) == -1);
+  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME - 1, &port) == -1);
+  CHECK(fbtrace_init((uint8_t *)small + 1, 32 + FBTRACE_MAX_FRAME, &port) == -1);
+  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME, &port) == 0);
+  CHECK(small_ring->size == 64);
+}
+
 static void test_drop_then_recover(void) {
   struct frame fr;
   int i;
   uint32_t dropped;
-  setup(64, &port);
+  setup(FBTRACE_MAX_FRAME, &port); /* smallest ring: 64 data bytes */
   CHECK(RING->size == 64);
   for (i = 0; i < 100 && RING->dropped == 0; i++) FB_EVENT(ev_fill, (uint32_t)i);
   dropped = RING->dropped;
@@ -336,6 +368,7 @@ static void test_enable_mask(void) {
 static void test_recursion_guard(void) {
   struct frame fr;
   int enters = 0, exits = 0;
+  uint64_t drops = 0;
   setup(1024, &inst_port);
   drain();
   CHECK(inst_work(20) == 41);
@@ -346,8 +379,50 @@ static void test_recursion_guard(void) {
       enters++;
     }
     if (fr.kind == 3) exits++;
+    if (fr.kind == 7) drops += fr.f[1];
   }
   CHECK(enters == 1 && exits == 1);
+  /* The hook's own enter/exit calls were skipped and reported as drops. */
+  CHECK(drops > 0 && drops == RING->dropped);
+}
+
+static void test_instrumented_lock(void) {
+  struct frame fr;
+  int events = 0;
+  uint64_t drops = 0;
+  inst_lock_calls = inst_unlock_calls = 0;
+  setup(1024, &inst_lock_port);
+  CHECK(inst_lock_depth == 0 && inst_lock_calls == 1 && inst_unlock_calls == 1);
+  stream_len = stream_pos = 0;
+  CHECK(next_frame(&fr) && fr.kind == 1); /* header still first */
+  FB_EVENT(ev_locked, 9u);
+  FB_EVENT(ev_locked, 10u);
+  CHECK(inst_lock_depth == 0 && inst_lock_calls == 3 && inst_unlock_calls == 3);
+  while (next_frame(&fr)) {
+    CHECK(!fr.bad);
+    if (fr.kind == 4) CHECK(fr.f[3] == 9u + (unsigned)events++);
+    if (fr.kind == 7) drops += fr.f[1];
+  }
+  CHECK(events == 2);
+  CHECK(drops > 0 && drops == RING->dropped);
+}
+
+static void test_skip_counted(void) {
+  struct frame fr;
+  setup(1024, &reentrant_port);
+  drain();
+  reenter_armed = 1;
+  FB_EVENT(ev_outer, 2u);
+  CHECK(reenter_armed == 0);
+  CHECK(next_frame(&fr) && fr.kind == 6);
+  CHECK(next_frame(&fr) && fr.kind == 4 && fr.f[3] == 2);
+  CHECK(!next_frame(&fr));
+  CHECK(RING->dropped == 0); /* the skip is folded in by the next writer */
+  FB_EVENT(ev_next, 3u);
+  CHECK(RING->dropped == 1);
+  CHECK(next_frame(&fr) && !fr.bad && fr.kind == 7 && fr.f[1] == 1);
+  CHECK(next_frame(&fr) && fr.kind == 4 && fr.f[3] == 3);
+  CHECK(!next_frame(&fr));
 }
 
 static void test_disabled_macros(void) {
@@ -371,6 +446,7 @@ static void test_disabled_macros(void) {
 
 int main(void) {
   RUN(header_first);
+  RUN(init_args);
   RUN(enter_exit);
   RUN(event_args);
   RUN(event_zero_args);
@@ -380,6 +456,8 @@ int main(void) {
   RUN(ctx_table_full);
   RUN(enable_mask);
   RUN(recursion_guard);
+  RUN(instrumented_lock);
+  RUN(skip_counted);
   RUN(disabled_macros);
   return failures ? 1 : 0;
 }
