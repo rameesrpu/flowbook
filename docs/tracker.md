@@ -17,7 +17,10 @@ How to use it:
 - Direction changed: Flowbook's main purpose is code intelligence for agents. Umbrella design
   `docs/superpowers/specs/2026-11-28-code-intelligence-design.md` approved by the user, on branch
   `design-3-code-intelligence` (not pushed). Pieces P1–P7 in the roadmap.
-- Next: brainstorm P1 (trace library and capture format) → P1 design → P1 plan.
+- P1 design `docs/superpowers/specs/2026-11-28-trace-library-design.md` and plan
+  `docs/superpowers/plans/2026-11-28-trace-library.md` approved (2026-11-28).
+- Next: build P1 subagent-driven (user's choice) on `design-3-code-intelligence`; then the
+  hardware check with the user.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -168,8 +171,11 @@ Rulings:
 
 1. Plans are written one piece at a time by the coordinator, not all up front and not by
    subagents (later pieces depend on earlier results). Cost: slower start on P4–P7.
+2. P1 execution: subagent-driven (user). Task reviewers only on Tasks 1, 4, 7 (format, parser,
+   decode) plus one final review on the most capable model. Cost: Tasks 2, 3, 5, 6, 8–10
+   unreviewed until the final review.
 
 Open points:
 
-- [ ] P1 brainstorm: instrumentation method, compiler support, UART throughput, per-test cuts.
+- [x] P1 brainstorm: shared memory to a Linux core as main transport; design + plan written.
 - [ ] Consider a first cut of P6 (MCP + clangd over existing knowledge) in parallel after P1's design.
