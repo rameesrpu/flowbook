@@ -47,6 +47,43 @@ opening 20 files, and keeping it checked against the code as the code changes.
 
 Success is measured, not assumed (see Evaluation).
 
+## Prior art and where Flowbook fits
+
+What coding agents use today for code intelligence, and the gap each leaves for an embedded
+stack:
+
+| Approach                                    | Gives the agent                                                         | Gap for an RTOS protocol stack                              |
+| ------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Language server via MCP (clangd)            | Exact definitions, references, types, macros under the real build flags | Synchronous calls only; no "what happens next" across tasks |
+| Ranked repo map (tree-sitter + PageRank)    | A compact overview of important symbols                                 | Shallow; no mechanisms                                      |
+| Embedding search over code                  | Fuzzy "where is X handled"                                              | Imprecise; misses indirect paths                            |
+| Code property graphs / dataflow query tools | Dataflow and impact queries                                             | Heavy; blind to queues, callbacks, dispatch tables          |
+| Generated wikis                             | Prose explanations                                                      | Drift from the code; unverifiable                           |
+| Runtime traces                              | What really happens, in order                                           | Need hardware and good scenarios                            |
+| Agent memory of past tasks                  | Lessons                                                                 | Usually unanchored and unchecked                            |
+
+Flowbook's position: combine these layers, each grounded in something checkable — facts from
+clangd, async edges from Flowbook rules, behaviour from traces, meaning from anchored and
+stale-checked agent notes, and links out to spec clauses and tests — behind one query interface
+with compact answers. What Flowbook already has that the others lack: knowledge that knows when
+it is stale (anchors + fingerprints), and the async hops (mailbox posts, callback registrations,
+dispatch, state transitions) where most of an RTOS stack's mechanism lives.
+
+## Principles from the brainstorm
+
+- **Answers, not files.** The agent should get a one-page model of a component or scenario
+  instead of reading 20 files and possibly missing half.
+- **Mechanical work in Flowbook, judgment in the model.** Flowbook computes (decode, diff,
+  cluster, coverage numbers) deterministically; the agent names, decides and explains; `check`
+  keeps the result honest. Flowbook never calls a model.
+- **Use the most capable model for rare, high-stakes decisions** (the architecture), cheaper
+  models for routine work.
+- **Failures are noise, lessons are signal.** Failed runs are diffed automatically and their raw
+  traces kept only for a while; what survives is the lesson.
+- **The reference moves.** A passing run of newer code replaces the old reference, so references
+  describe the code as it is, not as it was.
+- **Measure before polishing.** The benchmark decides which pieces stay.
+
 ## Goals, non-goals, anti-goals
 
 Goals:

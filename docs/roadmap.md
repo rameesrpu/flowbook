@@ -51,7 +51,8 @@ Why 1b before 2: state machines reuse the same rule matchers, and mailboxes pair
 
 ## Later
 
-- Log replay: follow a recorded trace through the diagrams.
+- Log replay in the diagrams: show a recorded trace (P2 reference flows) step by step in the webview.
+- Nightly hardware runs in CI on a self-hosted runner, feeding the capture store (user-side harness).
 - Marketplace / Open VSX publishing ([publishing.md](publishing.md)). The npm names `flowbook`
   and `flowbook-cli` are taken; pick another name before publishing.
 - Backlog tracks A–E (webview polish, CLI shipped with the extension, examples in CI, README,
@@ -60,4 +61,4 @@ Why 1b before 2: state machines reuse the same rule matchers, and mailboxes pair
 ## Out of scope
 
 Embedding-based RAG inside Flowbook (spec search is a separate tool, linked by clause
-references in design 5); languages other than C/C++; servers or accounts.
+references in P4/P5/P7 records); Flowbook calling a language model itself; languages other than C/C++; servers or accounts.
