@@ -21,8 +21,8 @@ How to use it:
   follow-up round are in. Full CI sequence green.
 - Next: P2 brainstorm → design → plan in a new session (user, 2026-11-28), built against
   `fixtures/trace-sample`; the P1 hardware check runs in parallel on the user's board (Monday).
-- Optional prep needing the user's `sudo apt`: `gcc-arm-none-eabi` (check R5 build has no
-  LDREX/STREX with `FBTRACE_NO_ATOMICS`), `gcc-aarch64-linux-gnu` (prebuilt drain), `clangd` (P6).
+- Toolchains now installed: `aarch64-linux-gnu-gcc` 15.2, `clangd` 21, TI Arm Clang 5.1.1 (in
+  CCS). R5 check done (P1 ruling 16); static aarch64 drain built outside the repo for the board.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -222,6 +222,11 @@ Rulings (build):
     partly run in parallel on disjoint files; final review on Fable plus one extra targeted round
     for an exclusive-access regression the fix wave introduced. Cost: tokens.
 15. An ESP32 on USB was offered for UART tests; no ESP-IDF toolchain installed, not used.
+16. Cortex-R5 check (TI Arm Clang 5.1.1, `-mcpu=cortex-r5 -mfloat-abi=hard -mfpu=vfpv3-d16 -O2`,
+    ARM and Thumb): library and an instrumented file compile cleanly; default build has 44
+    LDREX/STREX, all on `S.busy`/`S.skipped`/`S.probe`; `FBTRACE_NO_ATOMICS` build has 0. Use
+    `FBTRACE_NO_ATOMICS` for the first hardware run (single core, masking lock). Cost: none while
+    the stack runs on one core.
 
 Open points:
 

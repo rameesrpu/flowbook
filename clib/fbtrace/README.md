@@ -38,6 +38,10 @@ beyond `<stdint.h>`: `fbtrace.h` and `fbtrace.c`. The working example is
   do not work (no global monitor, for example some uncached regions on a Cortex-R5) and trace
   calls hang, build `fbtrace.c` with `-DFBTRACE_NO_ATOMICS`: those become plain volatile accesses,
   which is valid when `lock` masks interrupts on one core.
+- **Compilers.** Checked with GCC and Clang on Linux, and with TI Arm Clang 5.1 for Cortex-R5
+  (`-mcpu=cortex-r5`, ARM and Thumb, with `-finstrument-functions`). On that target the default
+  build has LDREX/STREX only on the library's own `.bss` state; the `FBTRACE_NO_ATOMICS` build has
+  none.
 
 ## 1. Add it to the build
 
