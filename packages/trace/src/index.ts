@@ -1,2 +1,7 @@
 /** Capture format version produced by the fbtrace C library (clib/fbtrace/FORMAT.md). */
 export const CAPTURE_FORMAT_VERSION = 1;
+
+export { parseElf, type Elf, type ElfFunction } from './elf.js';
+export { parseCapture, type CaptureRecord, type ParsedCapture } from './capture.js';
+export { decode, type DecodeInput, type DecodeSummary, type TraceEvent } from './decode.js';
+export { compiledFiles, functionAnchors, type AnchorResult, type FnAnchor } from './anchors.js';
