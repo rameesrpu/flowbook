@@ -75,6 +75,19 @@ describe('fingerprint', () => {
   });
 });
 
+describe('fingerprint trace macros', () => {
+  const fp = (src: string, file = 'x.c') => resolver.listSymbols(file, src)[0]!.fp;
+
+  it('ignores FB_* trace statements but not lowercase calls', () => {
+    const plain = 'void f(int a){ g(a); }';
+    expect(fp('void f(int a){ FB_EVENT(f_in, a); g(a); FB_MARK(done); }')).toBe(fp(plain));
+    expect(fp('void f(int a){ FB_EVENT(f_in, a); g(a); FB_MARK(done); }', 'x.cpp')).toBe(
+      fp(plain, 'x.cpp'),
+    );
+    expect(fp('void f(int a){ fb_event(a); g(a); }')).not.toBe(fp(plain));
+  });
+});
+
 describe('resolve', () => {
   it('resolves a unique symbol without a signature', () => {
     const r = resolver.resolve(

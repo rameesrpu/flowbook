@@ -142,11 +142,20 @@ function signature(fd: Node): string {
   return normalizeSig(`(${types.join(',')})${quals.join('')}`);
 }
 
+/** `FB_*(...);` trace-point statement: ignored by fingerprints so adding one never makes a record stale. */
+function isTraceStatement(n: Node): boolean {
+  if (n.type !== 'expression_statement') return false;
+  const call = n.namedChildren[0];
+  if (!call || call.type !== 'call_expression') return false;
+  const fn = call.childForFieldName('function');
+  return !!fn && fn.type === 'identifier' && /^FB_[A-Z0-9_]+$/.test(fn.text);
+}
+
 /** Hash of the node's text with comments removed and whitespace collapsed. */
 export function fingerprint(node: Node): string {
   const cuts: [number, number][] = [];
   const walk = (n: Node) => {
-    if (n.type === 'comment') cuts.push([n.startIndex, n.endIndex]);
+    if (n.type === 'comment' || isTraceStatement(n)) cuts.push([n.startIndex, n.endIndex]);
     else for (const c of n.children) if (c) walk(c);
   };
   walk(node);

@@ -9,6 +9,7 @@ import {
   fileLister,
   machineSummaries,
   headCommitFor,
+  listSourceFiles,
   readWorkspace,
   ruleSummaries,
   scanRoot,
@@ -24,6 +25,7 @@ import {
   type Resolver,
   type SymbolInfo,
 } from '@flowbook/resolver';
+import { compiledFiles, decode, functionAnchors, parseElf } from '@flowbook/trace';
 import { displayPath, formatDiagnostic, sortDiagnostics, type Io } from './io.js';
 
 export interface Context {
@@ -431,4 +433,91 @@ export function states(
     );
   }
   return code;
+}
+
+const RECORD_ORDER = ['enter', 'exit', 'event', 'mark', 'drop', 'hostmark'];
+const ET_DYN = 3;
+
+/** An error message with one `error: ` prefix (some library messages carry their own). */
+export function errorLine(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  return `error: ${msg.replace(/^error: /, '')}`;
+}
+
+/**
+ * Decodes a fbtrace capture against its ELF into anchored events (JSONL with --out) and prints
+ * a summary. Exit 1 on a decode error, or with --strict when anything is unresolved, ambiguous,
+ * dropped or corrupt, or the ELF is position-independent.
+ */
+export function traceDecode(
+  ctx: Context,
+  capture: string,
+  opts: {
+    elf?: string;
+    out?: string;
+    json?: boolean;
+    strict?: boolean;
+    compileCommands?: string;
+  } = {},
+): number {
+  if (!opts.elf) {
+    ctx.io.err('error: --elf is required');
+    return 1;
+  }
+  if (opts.compileCommands !== undefined && !existsSync(opts.compileCommands)) {
+    ctx.io.err(`error: compile_commands.json not found: ${opts.compileCommands}`);
+    return 1;
+  }
+  try {
+    const ccPath = [
+      opts.compileCommands,
+      join(ctx.root, 'compile_commands.json'),
+      join(ctx.root, 'build', 'compile_commands.json'),
+    ].find((p) => p !== undefined && (p === opts.compileCommands || existsSync(p)));
+    let files = ccPath === undefined ? undefined : compiledFiles(ctx.root, ccPath);
+    if (files === undefined) {
+      ctx.io.err('warning: no compile_commands.json; resolving against all source files');
+      files = listSourceFiles(ctx.root);
+    }
+    const ws = readWorkspace(ctx.root);
+    const elf = readFileSync(opts.elf);
+    const pie = parseElf(elf).type === ET_DYN;
+    if (pie) ctx.io.err('warning: PIE ELF (ET_DYN): link with -no-pie / fixed addresses');
+    const { events, summary } = decode({
+      capture: readFileSync(capture),
+      elf,
+      anchorOf: functionAnchors(ctx.resolver, ctx.root, files),
+      instances: ws.config.instances ?? [],
+    });
+    if (opts.out) {
+      writeFileSync(opts.out, events.map((e) => JSON.stringify(e) + '\n').join(''));
+    }
+    if (opts.json) {
+      ctx.io.out(JSON.stringify(summary, null, 2));
+    } else {
+      const records = RECORD_ORDER.filter((k) => (summary.records[k] ?? 0) > 0)
+        .map((k) => `${k} ${summary.records[k]}`)
+        .join(', ');
+      const contexts = summary.contexts.map((c) => `${c.name} ${c.records}`).join(', ');
+      ctx.io.out(
+        `build ${summary.buildId}, ${summary.clockHz} Hz, ${summary.costTicks} ticks/record, ` +
+          `${(summary.durationUs / 1000).toFixed(3)} ms`,
+      );
+      ctx.io.out(`records: ${records || 'none'}`);
+      ctx.io.out(`contexts: ${contexts || 'none'}`);
+      ctx.io.out(
+        `drops ${summary.drops}, corrupt ${summary.corrupt}, ` +
+          `unmatched exits ${summary.unmatchedExits}, open at end ${summary.openAtEnd}`,
+      );
+      if (summary.unresolved.length) ctx.io.out(`unresolved: ${summary.unresolved.join(', ')}`);
+      if (summary.ambiguous.length) ctx.io.out(`ambiguous: ${summary.ambiguous.join(', ')}`);
+    }
+    const dirty =
+      pie ||
+      summary.unresolved.length + summary.ambiguous.length + summary.drops + summary.corrupt > 0;
+    return opts.strict && dirty ? 1 : 0;
+  } catch (e) {
+    ctx.io.err(errorLine(e));
+    return 1;
+  }
 }

@@ -2,6 +2,7 @@ import type { z } from 'zod';
 import { ConnectionsFileRecord, type Connections } from './connections.js';
 import {
   ConfigFileRecord,
+  type InstanceRecord,
   FlowFileRecord,
   type BlockRecord,
   type FlowRecord,
@@ -34,6 +35,7 @@ export interface Flow {
 
 export interface Config {
   groups: Located<GroupRecord>[];
+  instances: Located<InstanceRecord>[];
 }
 
 export function parseLines<S extends z.ZodType>(
@@ -112,7 +114,10 @@ export function parseFlow(
 
 export function parseConfig(text: string, file: string, diagnostics: Diagnostic[] = []): Config {
   const records = parseLines(text, file, ConfigFileRecord, diagnostics);
-  return { groups: records.filter((r) => r.kind === 'group') };
+  return {
+    groups: records.filter((r) => r.kind === 'group'),
+    instances: records.filter((r) => r.kind === 'instance'),
+  };
 }
 
 export function parseConnections(

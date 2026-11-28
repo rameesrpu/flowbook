@@ -1,10 +1,21 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Resolver } from '@flowbook/resolver';
+import { buildElf } from '../../trace/src/testing/elf-builder.js';
+import { encCtx, encEnter, encEvent, encExit, encHeader } from '../../trace/src/testing/encode.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { check, resolve, sites, stale, stamp, states, type Context } from './commands.js';
+import {
+  check,
+  resolve,
+  sites,
+  stale,
+  stamp,
+  states,
+  traceDecode,
+  type Context,
+} from './commands.js';
 
 const fixture = fileURLToPath(new URL('../../../fixtures/cpp-sample', import.meta.url));
 
@@ -459,5 +470,148 @@ describe('check with machines', () => {
     expect(check(ctx, { strict: true })).toBe(0);
     expect(out.some((l) => l.includes('DEV_ST_TYPO') && l.includes('warning'))).toBe(true);
     expect(out.at(-1)).toContain('1 unknown source state');
+  });
+});
+
+describe('trace decode', () => {
+  const A = 0x1000;
+  const B = 0x1100;
+  const DESC = 0x3000;
+  const STR = 0x4000;
+
+  /** Builder ELF32: functions a/b, one event descriptor at DESC, build id `buildId`. */
+  function testElf(buildId = 'B1', eType = 2): Uint8Array {
+    const strings = ['ar_open, handle, st', 'src/x.c', 'a', buildId];
+    const offs: number[] = [];
+    const bytes: number[] = [];
+    for (const s of strings) {
+      offs.push(STR + bytes.length);
+      bytes.push(...new TextEncoder().encode(s), 0);
+    }
+    const desc = new Uint8Array(0x20);
+    const dv = new DataView(desc.buffer);
+    dv.setUint32(0, offs[0]!, true);
+    dv.setUint32(4, offs[1]!, true);
+    dv.setUint32(8, offs[2]!, true);
+    return buildElf({
+      class: 32,
+      machine: 40,
+      eType,
+      symbols: [
+        { name: 'x.c', value: 0, size: 0, type: 'FILE', bind: 'LOCAL' },
+        { name: 'a', value: A, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
+        { name: 'b', value: B, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
+        { name: 'fbtrace_build_id', value: offs[3]!, size: 3, type: 'OBJECT', bind: 'GLOBAL' },
+      ],
+      sections: [
+        { name: '.text', addr: A, data: new Uint8Array(0x200), exec: true },
+        { name: '.rodata', addr: DESC, data: desc },
+        { name: '.strs', addr: STR, data: Uint8Array.from(bytes) },
+      ],
+    });
+  }
+
+  const capture = (id = 'B1', withB = true) =>
+    Uint8Array.from(
+      [
+        encHeader(1, 4, 1_000_000, 12, 1000n, id),
+        encCtx(0, 0x2000n, 'main'),
+        encEnter(0, 1100n, A),
+        encEvent(0, 1110n, DESC, [5, 0]),
+        ...(withB ? [encEnter(0, 1120n, B), encExit(0, 1130n, B)] : []),
+        encExit(0, withB ? 1500n : 1140n, A),
+      ].flat(),
+    );
+
+  beforeEach(() => {
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(join(root, 'src/x.c'), 'void a(void) {}\n');
+    writeFileSync(join(root, 'cap.bin'), capture());
+    writeFileSync(join(root, 'fw.elf'), testElf());
+  });
+
+  const run = (opts: Parameters<typeof traceDecode>[2] = {}) =>
+    traceDecode(ctx, join(root, 'cap.bin'), { elf: join(root, 'fw.elf'), ...opts });
+
+  it('prints a text summary', () => {
+    expect(run()).toBe(0);
+    expect(out).toEqual([
+      'build B1, 1000000 Hz, 12 ticks/record, 0.500 ms',
+      'records: enter 2, exit 2, event 1',
+      'contexts: main 5',
+      'drops 0, corrupt 0, unmatched exits 0, open at end 0',
+      'unresolved: b',
+    ]);
+    expect(err).toEqual(['warning: no compile_commands.json; resolving against all source files']);
+  });
+
+  it('prints the summary as JSON', () => {
+    expect(run({ json: true })).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({ buildId: 'B1', unresolved: ['b'] });
+  });
+
+  it('uses compile_commands.json when present', () => {
+    writeFileSync(
+      join(root, 'compile_commands.json'),
+      JSON.stringify([{ directory: root, file: 'src/x.c', command: 'cc x.c' }]),
+    );
+    expect(run()).toBe(0);
+    expect(err).toEqual([]);
+  });
+
+  it('errors on an explicit missing --compile-commands', () => {
+    const missing = join(root, 'nope.json');
+    expect(run({ compileCommands: missing })).toBe(1);
+    expect(err).toEqual([`error: compile_commands.json not found: ${missing}`]);
+    expect(out).toEqual([]);
+  });
+
+  it('writes events as JSONL with --out', () => {
+    expect(run({ out: join(root, 'events.jsonl') })).toBe(0);
+    const lines = readFileSync(join(root, 'events.jsonl'), 'utf8').trim().split('\n');
+    expect(lines.map((l) => (JSON.parse(l) as { kind: string }).kind)).toEqual([
+      'enter',
+      'event',
+      'enter',
+      'exit',
+      'exit',
+    ]);
+  });
+
+  it('fails --strict on an unresolved function, but only then', () => {
+    expect(run({ strict: true })).toBe(1);
+    expect(out[0]).toMatch(/^build B1/);
+    writeFileSync(join(root, 'cap.bin'), capture('B1', false));
+    out.length = 0;
+    expect(run({ strict: true })).toBe(0);
+    expect(out).toContain('records: enter 1, exit 1, event 1');
+  });
+
+  it('fails on a mismatched build id', () => {
+    writeFileSync(join(root, 'cap.bin'), capture('B2'));
+    expect(run()).toBe(1);
+    expect(err.join('\n')).toContain('build id mismatch');
+  });
+
+  it('warns about a PIE ELF, and fails --strict on it', () => {
+    writeFileSync(join(root, 'cap.bin'), capture('B1', false));
+    writeFileSync(join(root, 'fw.elf'), testElf('B1', 3));
+    const warning = 'warning: PIE ELF (ET_DYN): link with -no-pie / fixed addresses';
+    expect(run()).toBe(0);
+    expect(err).toContain(warning);
+    err.length = 0;
+    expect(run({ strict: true })).toBe(1);
+    expect(err).toContain(warning);
+  });
+
+  it('prefixes ELF errors once', () => {
+    writeFileSync(join(root, 'fw.elf'), 'not an elf');
+    expect(run()).toBe(1);
+    expect(err.at(-1)).toBe('error: not an ELF file');
+  });
+
+  it('requires --elf', () => {
+    expect(traceDecode(ctx, join(root, 'cap.bin'), {})).toBe(1);
+    expect(err).toContain('error: --elf is required');
   });
 });

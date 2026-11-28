@@ -5,6 +5,7 @@ import {
   collapseBelow,
   jsonSchemas,
   loadWorkspace,
+  parseConfig,
   parseFlow,
   project,
   validateFlow,
@@ -210,5 +211,25 @@ describe('jsonSchemas', () => {
   it('emits a schema for flow lines', () => {
     const s = jsonSchemas() as { $defs: { flowLine: { oneOf?: unknown[]; anyOf?: unknown[] } } };
     expect((s.$defs.flowLine.oneOf ?? s.$defs.flowLine.anyOf)!.length).toBe(4);
+  });
+});
+
+describe('config instance record', () => {
+  it('parses instance records', () => {
+    const d: Diagnostic[] = [];
+    const c = parseConfig(
+      '{"kind":"config","version":1}\n{"kind":"instance","event":"ar_open","arg":"handle"}',
+      'c',
+      d,
+    );
+    expect(d).toEqual([]);
+    expect(c.instances.map((r) => ({ ...r }))).toMatchObject([
+      { kind: 'instance', event: 'ar_open', arg: 'handle' },
+    ]);
+  });
+  it('rejects unknown fields', () => {
+    const d: Diagnostic[] = [];
+    parseConfig('{"kind":"instance","event":"e","arg":"a","x":1}', 'c', d);
+    expect(d).toHaveLength(1);
   });
 });

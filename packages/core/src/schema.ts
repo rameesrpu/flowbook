@@ -102,7 +102,22 @@ export const GroupRecord = z
   })
   .strict();
 
-export const ConfigFileRecord = z.discriminatedUnion('kind', [ConfigRecord, GroupRecord]);
+export const InstanceRecord = z
+  .object({
+    kind: z.literal('instance'),
+    event: z.string().min(1).describe('FB_EVENT name, e.g. "ar_open"'),
+    arg: z
+      .string()
+      .min(1)
+      .describe('Argument expression as written in the FB_EVENT call, e.g. "handle"'),
+  })
+  .strict();
+
+export const ConfigFileRecord = z.discriminatedUnion('kind', [
+  ConfigRecord,
+  GroupRecord,
+  InstanceRecord,
+]);
 
 export type Anchor = z.infer<typeof Anchor>;
 export type FlowRecord = z.infer<typeof FlowRecord>;
@@ -112,4 +127,5 @@ export type StepRecord = z.infer<typeof StepRecord>;
 export type BlockRecord = z.infer<typeof BlockRecord>;
 export type FlowFileRecord = z.infer<typeof FlowFileRecord>;
 export type GroupRecord = z.infer<typeof GroupRecord>;
+export type InstanceRecord = z.infer<typeof InstanceRecord>;
 export type ConfigFileRecord = z.infer<typeof ConfigFileRecord>;

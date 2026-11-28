@@ -1,0 +1,44 @@
+/*
+ * trace-sample <ring-file> [ring-bytes=1048576] [wait-reader-ms=0]
+ *
+ * Maps <ring-file> as the fbtrace ring, starts the stack and app tasks and
+ * exits after the app's last callback. With wait-reader-ms, waits that long
+ * for a reader (fbtrace-drain) to attach before starting.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 Ramees Puzakkal
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "app/app.h"
+#include "fbtrace.h"
+#include "port.h"
+#include "stack/stack.h"
+
+static void system_start(void) {
+  stack_init();
+  os_task_create("stack", stack_task);
+  os_task_create("app", app_task);
+  FB_MARK(startup_done);
+}
+
+/* Not traced: it runs before the ring exists. */
+__attribute__((no_instrument_function)) int main(int argc, char **argv) {
+  uint32_t ring_bytes = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 1048576u;
+  uint32_t wait_ms = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
+  if (argc < 2) {
+    fprintf(stderr, "usage: trace-sample <ring-file> [ring-bytes] [wait-reader-ms]\n");
+    return 2;
+  }
+  if (port_trace_init(argv[1], ring_bytes) != 0) {
+    fprintf(stderr, "error: cannot set up the ring in %s\n", argv[1]);
+    return 1;
+  }
+  if (wait_ms) port_wait_reader(wait_ms);
+  os_cpu_enter("main");
+  system_start();
+  os_wait_shutdown();
+  return 0; /* the tasks are blocked, so nothing is mid-record */
+}

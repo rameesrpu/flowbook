@@ -12,7 +12,8 @@
   },
   "dependencies": {
     "@flowbook/core": "workspace:*",
-    "@flowbook/resolver": "workspace:*"
+    "@flowbook/resolver": "workspace:*",
+    "@flowbook/trace": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "^0.28.2"

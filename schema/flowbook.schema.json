@@ -275,6 +275,31 @@
             "paths"
           ],
           "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "instance"
+            },
+            "event": {
+              "type": "string",
+              "minLength": 1,
+              "description": "FB_EVENT name, e.g. \"ar_open\""
+            },
+            "arg": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Argument expression as written in the FB_EVENT call, e.g. \"handle\""
+            }
+          },
+          "required": [
+            "kind",
+            "event",
+            "arg"
+          ],
+          "additionalProperties": false
         }
       ]
     },
