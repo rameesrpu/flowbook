@@ -14,12 +14,14 @@ import {
   readWorkspace,
   repoTop,
   repoTopFor,
+  resolveCommit,
   type SymbolInfo,
 } from '@flowbook/resolver';
 import {
   decode,
   listRunDirs,
-  readRun,
+  readManifest,
+  readRunFiles,
   refSlug,
   renderText,
   summarizeRun,
@@ -65,16 +67,20 @@ function lazySetup(ctx: Context, compileCommands?: string): () => DecodeSetup {
   };
 }
 
-/** Verifies and decodes one run directory into the index, unless its manifest is unchanged. */
+/**
+ * Verifies and decodes one run directory into the index, unless its manifest is unchanged: an
+ * unchanged run.json (same hash as indexed) is skipped without reading the run's other files.
+ */
 function importDir(
   index: TraceIndex,
   dir: string,
   setup: () => DecodeSetup,
 ): { row: RunRow; unchanged: boolean } {
-  const stored = readRun(dir);
-  const run = stored.manifest.run;
-  const unchanged = index.manifestHash(run) === stored.manifestHash;
+  const head = readManifest(dir);
+  const run = head.manifest.run;
+  const unchanged = index.manifestHash(run) === head.manifestHash;
   if (!unchanged) {
+    const stored = readRunFiles(head);
     const { anchorOf, instances } = setup();
     const { events, summary } = decode({
       capture: stored.capture,
@@ -126,6 +132,10 @@ export function traceImport(
   if (!opened) return 1;
   const { ws, store, index } = opened;
   try {
+    if (!existsSync(store)) {
+      ctx.io.err(`error: capture store not found: ${store}`);
+      return 1;
+    }
     const setup = lazySetup(ctx, opts.compileCommands);
     const targets =
       dirs.length === 0
@@ -152,8 +162,16 @@ export function traceImport(
         if (!cur || later(r, cur)) newest.set(r.test, r);
       }
       for (const r of newest.values()) {
-        if (existsSync(join(ctx.root, refFile(r.test)))) continue;
-        promoteRow(ctx, index, ws, r, {});
+        const path = join(ctx.root, refFile(r.test));
+        if (existsSync(path)) {
+          // An existing file is skipped when it is this test's reference, a collision otherwise.
+          if (referenceTest(path) !== r.test) {
+            ctx.io.err(collisionError(ctx, r.test, path));
+            failed++;
+          }
+          continue;
+        }
+        if (promoteRow(ctx, index, ws, r, {}) !== 0) failed++;
       }
     }
     return failed > 0 ? 1 : 0;
@@ -255,7 +273,8 @@ interface SourceAt {
 
 /**
  * Where each anchored file's text comes from: the file at its repo's commit in the run, or the
- * problem that prevents that (no entry for the repo, or a commit missing from the clone).
+ * problem that prevents that (no entry for the repo, or a commit missing from the clone). The
+ * manifest's commit is resolved in that repo, so `sha` is always the full SHA.
  */
 function sourcesAtRun(
   root: string,
@@ -266,6 +285,7 @@ function sourcesAtRun(
   const rootTop = repoTop(realRoot);
   const sources = new Map<string, SourceAt>();
   const problems: string[] = [];
+  const full = new Map<string, string | undefined>();
   for (const file of files) {
     const top = repoTopFor(root, file);
     if (top === undefined) {
@@ -273,9 +293,16 @@ function sourcesAtRun(
       continue;
     }
     const key = top === rootTop ? '.' : toPosix(relative(realRoot, top));
-    const sha = commits[key];
-    if (sha === undefined) {
+    const given = commits[key];
+    if (given === undefined) {
       problems.push(`no commit for repo "${key}" of ${file}`);
+      continue;
+    }
+    const at = `${top}\0${given}`;
+    if (!full.has(at)) full.set(at, resolveCommit(top, given));
+    const sha = full.get(at);
+    if (sha === undefined) {
+      problems.push(`${given} is not a commit of repo "${key}"`);
       continue;
     }
     const text = fileAtCommit(root, sha, file);
@@ -285,7 +312,7 @@ function sourcesAtRun(
     }
     sources.set(file, { text, sha });
   }
-  return { sources, problems };
+  return { sources, problems: [...new Set(problems)] };
 }
 
 function readWorking(root: string, file: string): string | undefined {
@@ -307,6 +334,14 @@ function referenceTest(path: string): string | null {
     }
   }
   return null;
+}
+
+/** The error for a test whose reference file holds another test's reference (or no reference). */
+function collisionError(ctx: Context, test: string, path: string): string {
+  const other = referenceTest(path);
+  const holds =
+    other === null ? 'a flow that is not a reference' : `the reference of test "${other}"`;
+  return `error: ${displayPath(ctx.root, refFile(test))} holds ${holds}; test "${test}" maps to the same file`;
 }
 
 /** Writes the run as its test's reference flow (or to `opts.out`). Exit code. */
@@ -340,16 +375,9 @@ function promoteRow(
 
   const flowRel = refFile(row.test);
   const target = opts.out !== undefined ? resolvePath(opts.out) : join(ctx.root, flowRel);
-  if (opts.out === undefined && existsSync(target)) {
-    const other = referenceTest(target);
-    if (other !== row.test) {
-      const holds =
-        other === null ? 'a flow that is not a reference' : `the reference of test "${other}"`;
-      ctx.io.err(
-        `error: ${displayPath(ctx.root, flowRel)} holds ${holds}; test "${row.test}" maps to the same file`,
-      );
-      return 1;
-    }
+  if (opts.out === undefined && existsSync(target) && referenceTest(target) !== row.test) {
+    ctx.io.err(collisionError(ctx, row.test, target));
+    return 1;
   }
 
   const { tasks, cutDepth } = summarizeWithBudget(() => index.eventsIter(row.run), {

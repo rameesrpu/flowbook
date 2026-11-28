@@ -75,7 +75,7 @@ tag `reference`; at most one `reference` record per file.
 | `build`      | string        | build identifier of the traced binary                                         |
 | `events`     | int >= 0      | events in the run                                                             |
 | `drops`      | int >= 0      | dropped events                                                                |
-| `unresolved` | int >= 0      | events that could not be anchored                                             |
+| `unresolved` | int >= 0      | functions that could not be resolved to a source symbol                       |
 | `maxSteps`   | int > 0       | step limit used when building the flow                                        |
 | `forced`     | string[]      | optional; overridden checks: `verdict`, `drops`, `corrupt`, `dirty`, `commit` |
 

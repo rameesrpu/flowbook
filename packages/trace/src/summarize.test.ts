@@ -643,3 +643,75 @@ describe('refSlug', () => {
     expect(refSlug('a/b:c_d.e-f')).toBe('a-b-c_d.e-f');
   });
 });
+
+describe('budget search', () => {
+  /** The scan the budget used to do: deepest-1, deepest-2, …, 0; first that fits, else 0. */
+  function linearCut(events: TraceEvent[], maxSteps: number): number | undefined {
+    const deepest = Math.max(...events.map((e) => e.depth ?? 0));
+    if (countSteps(summarizeRun(events, { instances: [] })) <= maxSteps) return undefined;
+    for (let d = deepest - 1; d > 0; d--) {
+      if (countSteps(summarizeRun(events, { instances: [], maxDepth: d })) <= maxSteps) return d;
+    }
+    return 0;
+  }
+
+  /** A chain `n1 → n2 → … → nD`, each level with two distinct leaves, so steps grow with depth. */
+  function deepRun(depth: number): TraceEvent[] {
+    const level = (k: number): TraceEvent[] =>
+      call('t', `n${k}`, k, [
+        call('t', `l${k}a`, k + 1),
+        ...(k < depth ? [level(k + 1)] : []),
+        call('t', `l${k}b`, k + 1),
+      ]);
+    return level(1);
+  }
+
+  it('bisects the cut depth: same choice as the linear scan, logarithmic passes', () => {
+    const D = 64;
+    const events = deepRun(D);
+    const full = countSteps(summarizeRun(events, { instances: [] }));
+    for (const maxSteps of [1, 2, 3, 10, 50, 100, 150, full - 1, full]) {
+      let passes = 0;
+      const factory = (): Iterable<TraceEvent> => {
+        passes++;
+        return events;
+      };
+      const got = summarizeWithBudget(factory, { instances: [], maxSteps });
+      const want = linearCut(events, maxSteps);
+      expect(got.cutDepth, `maxSteps ${maxSteps}`).toBe(want);
+      const wantTasks =
+        want === undefined
+          ? summarizeRun(events, { instances: [] })
+          : summarizeRun(events, { instances: [], maxDepth: want });
+      expect(JSON.stringify(got.tasks)).toBe(JSON.stringify(wantTasks));
+      // full pass + deepest-1 + ⌈log2 D⌉ bisection passes (the linear scan needed up to D).
+      expect(passes, `maxSteps ${maxSteps}`).toBeLessThanOrEqual(2 + Math.ceil(Math.log2(D)));
+    }
+  });
+
+  it('known limit: inline dispatch loop without per-iteration call', () => {
+    // for (;;) { recv(); switch (msg) { case A: handleA(); … } } — no wrapper function per
+    // iteration, and the handler varies with the data. Folding finds no period in the task's
+    // flat call list, so it stays long; this pins today's output, not the wanted one.
+    let state = 12345;
+    const rnd = (): number => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+    const handlers = ['handleA', 'handleB', 'handleC', 'handleD'];
+    const events: TraceEvent[] = [enter('disp', 'dispatch_task', 1)];
+    for (let i = 0; i < 2000; i++) {
+      events.push(...call('disp', 'recv', 2));
+      const h = handlers[Math.floor(rnd() * handlers.length)]!;
+      events.push(...call('disp', h, 2, [call('disp', 'reply', 3)]));
+    }
+    const full = summarizeRun(events, { instances: [] });
+    const fullSteps = countSteps(full);
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 300 });
+    const lines = renderText(tasks, { instances: [] });
+    expect(fullSteps).toBe(4126);
+    expect(cutDepth).toBe(1);
+    expect(countSteps(tasks)).toBe(1);
+    expect(lines).toEqual(['task disp', '  dispatch_task (open at end) (+6000 calls below)']);
+  });
+});

@@ -1,6 +1,6 @@
 # Design 3 / P2 — Trace import and reference flows
 
-Date: 2026-11-28. Status: written by the coordinator; **waiting for the user's approval**. Part of
+Date: 2026-11-28. Status: approved and built (branch design-3-p2-reference-flows). Part of
 the umbrella design [2026-11-28-code-intelligence-design.md](2026-11-28-code-intelligence-design.md)
 (read that first); builds on P1 ([2026-11-28-trace-library-design.md](2026-11-28-trace-library-design.md),
 [clib/fbtrace/FORMAT.md](../../../clib/fbtrace/FORMAT.md)).
@@ -125,7 +125,8 @@ variable `FLOWBOOK_STORE`, or a `store` record in `.flowbook/config.jsonl`
   reference file name is derived from it, see below). `verdict` is `pass | fail | error |
 unknown`. `commits` maps each git repo the build used (its top-level path relative to
   `--root`, `"."` for the root's own repo; submodules and nested repos get their own entry) to
-  the commit the firmware was built from. This follows the design rule that `verified` is the
+  the commit the firmware was built from, as a hex SHA (7-64 chars; names like `HEAD` are
+  rejected). This follows the design rule that `verified` is the
   commit of the repo _containing the source file_. `dirty` says some build tree had local
   changes. Paths are relative to the run directory.
 - `files` maps paths to content hashes; import verifies them and refuses a mismatch. `report`
@@ -161,8 +162,11 @@ All under `flowbook trace`, all taking `--root` and `--store`:
   read and validate `run.json`, verify hashes, decode (the P1 path: build id check, anchors via
   `compile_commands.json`, instance config), write rows in one transaction. Prints one line per
   run (`requests-50  2026-…-requests-50  pass  1312 events  0 drops`). A run that fails to decode
-  is reported and skipped; exit 1 if any run failed. `--promote` then promotes each imported
-  passing run whose test has **no reference yet** (it never replaces one).
+  is reported and skipped; exit 1 if any run failed. A run whose `run.json` hash equals the
+  index's is skipped without reading its other files. A store directory that does not exist is
+  an error. `--promote` then promotes each imported passing run whose test has **no reference
+  yet** (it never replaces one); a refused promote, or an existing file holding another test's
+  reference (slug collision), is reported and makes the exit code 1.
 - `runs [--test <t>] [--json]` — one line per run: run, test, verdict, started, events, drops,
   and `*` for the run a reference currently names.
 - `show <run> [--ctx <name>] [--depth <n>] [--json]` — the summarized run (same summarizer as
@@ -227,7 +231,7 @@ in this order:
 - `block`s: one `par` per task (`task <ctx>`), `loop` per fold (`×50`) and per variant. No `alt`.
 
 Node ids: the function name; a static function whose name also occurs in another file gets
-`<name>@<file base>`; task nodes `task.<ctx>`. The flow summary is run-independent (test,
+`<name>.<file base>` (core ids do not allow `@`); task nodes `task.<ctx>`. The flow summary is run-independent (test,
 tasks, the per-task note); everything run-specific (run, commit, date, build id, duration)
 lives only in the `reference` record, so two promotes of equivalent runs differ only there.
 
@@ -239,7 +243,8 @@ hand-written flows or (later) lessons. The skill says so.
 
 **Fingerprints from the run's commit.** For each anchored node, promote finds the repo containing
 the file (as `headCommitFor` does), looks up that repo's entry in `commits`, reads the file at
-that commit (`fileAtCommit`) and stores that fingerprint with `verified` = that commit. A file in
+that commit (`fileAtCommit`) and stores that fingerprint with `verified` = that commit, expanded
+to its full SHA in that repo (the `reference` record keeps `commits` as the manifest gives them). A file in
 a repo with no entry, or whose commit is not in the local clone, refuses the promote (`commit` in
 `forced` when overridden; then the working tree is used for those files). If the
 code changed after the run, the reference is stale the moment it is written, which is the truth.

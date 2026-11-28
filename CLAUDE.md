@@ -33,7 +33,7 @@ pnpm flowbook trace decode <capture> --elf <file> --root <dir>   # fbtrace captu
 pnpm flowbook check --strict --root fixtures/trace-sample
 fixtures/trace-sample/run-test.sh fixtures/trace-sample/build/store requests-50   # a run into the fixture's store
 pnpm flowbook trace import --root fixtures/trace-sample                          # store runs → .flowbook/cache index
-pnpm flowbook trace promote <run> --root fixtures/trace-sample                   # run → .flowbook/flows/ref.<test>.jsonl
+pnpm flowbook trace promote <run> --root fixtures/trace-sample                   # run → .flowbook/flows/ref.<slug>.jsonl
 pnpm flowbook sites --root fixtures/cpp-sample            # connection sites + one summary line per rule
 pnpm --filter @flowbook/webview dev                       # webview harness on the fixture
 pnpm --filter flowbook package                            # → packages/extension/flowbook-*.vsix

@@ -933,6 +933,141 @@ describe('trace store commands', () => {
     );
   });
 
+  it('rejects a manifest whose commit is not a hex SHA at import', () => {
+    writeRun('r1', { commits: { '.': 'HEAD' } });
+    expect(traceImport(ctx, [], { store })).toBe(1);
+    expect(err).toEqual([
+      expect.stringMatching(/^error: .*r1: .*run\.json: commits\.\.: use a hex commit SHA/),
+    ]);
+  });
+
+  it('expands a short commit to the full SHA in verified', () => {
+    const head = git('rev-parse', 'HEAD');
+    writeRun('r1', { commits: { '.': head.slice(0, 8) } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const recs = records('basic');
+    expect(recs[1]!.commits).toEqual({ '.': head.slice(0, 8) });
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(head);
+    reset();
+    expect(check(ctx, { strict: true })).toBe(0);
+  });
+
+  it('refuses a commit that does not resolve in its repo', () => {
+    writeRun('r1', { commits: { '.': '0123456789abcdef' } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(1);
+    expect(err.at(-1)).toMatch(
+      /^error: refusing to promote r1: commit .*0123456.* \(use --force\)$/,
+    );
+  });
+
+  it('skips an unchanged run without reading its capture', () => {
+    const dir = writeRun('r1');
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    rmSync(join(dir, 'capture.fbt'));
+    reset();
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    expect(out).toEqual(['r1  basic  pass  15 events  0 drops  (unchanged)']);
+    expect(err).toEqual([]);
+    // A changed manifest is verified again.
+    const manifest = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as object;
+    writeFileSync(join(dir, 'run.json'), JSON.stringify({ ...manifest, test: 'renamed' }));
+    reset();
+    expect(traceImport(ctx, [], { store })).toBe(1);
+    expect(err).toEqual([expect.stringMatching(/r1: capture\.fbt: cannot read$/)]);
+  });
+
+  it('errors on a store directory that does not exist', () => {
+    const missing = join(store, 'nope');
+    expect(traceImport(ctx, [], { store: missing })).toBe(1);
+    expect(err).toEqual([`error: capture store not found: ${missing}`]);
+  });
+
+  it('import --promote fails when a promotion is refused', () => {
+    writeRun('r1', { dirty: true });
+    writeRun('r2', { test: 'other' });
+    expect(traceImport(ctx, [], { store, promote: true })).toBe(1);
+    expect(err.at(-1)).toMatch(/^error: refusing to promote r1: dirty build \(use --force\)$/);
+    expect(existsSync(refPath('basic'))).toBe(false);
+    expect(existsSync(refPath('other'))).toBe(true);
+  });
+
+  it('import --promote reports a slug collision', () => {
+    writeRun('r1', { test: 'a b' });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const before = readFileSync(refPath('a-b'), 'utf8');
+    writeRun('r2', { test: 'a/b' });
+    reset();
+    expect(traceImport(ctx, [], { store, promote: true })).toBe(1);
+    expect(err).toEqual([
+      `error: ${displayPath(root, '.flowbook/flows/ref.a-b.jsonl')} holds the reference of test "a b"; test "a/b" maps to the same file`,
+    ]);
+    expect(readFileSync(refPath('a-b'), 'utf8')).toBe(before);
+  });
+
+  it('maps a root below its repo top to the "." commit', () => {
+    // The Flowbook root is a subdirectory of the git repo: "." still means the repo of root.
+    const top = root;
+    const sub = join(top, 'fw');
+    mkdirSync(join(sub, 'src'), { recursive: true });
+    mkdirSync(join(sub, '.flowbook', 'flows'), { recursive: true });
+    writeFileSync(join(sub, 'src/app.c'), SRC);
+    writeFileSync(
+      join(sub, 'compile_commands.json'),
+      JSON.stringify([{ directory: sub, file: 'src/app.c', command: 'cc -c src/app.c' }]),
+    );
+    git('add', '.');
+    git('commit', '-q', '-m', 'fw');
+    const head = git('rev-parse', 'HEAD');
+    writeRun('r1', { commits: { '.': head } });
+    edit('fw/src/app.c', 'helper(); }', 'helper(); helper(); }');
+    const subCtx = { ...ctx, root: sub };
+    expect(tracePromote(subCtx, 'r1', { store })).toBe(0);
+    const recs = readFileSync(join(sub, '.flowbook/flows/ref.basic.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(head);
+    reset();
+    // Fingerprint from the commit, not the edited working tree: work is stale, helper is not.
+    expect(check(subCtx, { strict: true })).toBe(1);
+    expect(out.filter((l) => l.includes('stale:'))).toEqual([
+      expect.stringContaining('src/app.c#work'),
+    ]);
+  });
+
+  it('takes fingerprints of a nested repo from its own commit', () => {
+    // src/ becomes its own repository (ignored by the outer one) with its own commits entry.
+    const inner = join(root, 'src');
+    const gitIn = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+        cwd: inner,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    git('rm', '-q', '--cached', 'src/app.c');
+    writeFileSync(join(root, '.gitignore'), 'src/\n');
+    git('add', '.gitignore');
+    git('commit', '-q', '-m', 'nest src');
+    gitIn('init', '-q');
+    gitIn('add', '.');
+    gitIn('commit', '-q', '-m', 'inner v1');
+    const innerV1 = gitIn('rev-parse', 'HEAD');
+    edit('src/app.c', 'helper(); }', 'helper(); helper(); }');
+    gitIn('commit', '-q', '-am', 'inner v2');
+    writeRun('r1', { commits: { '.': git('rev-parse', 'HEAD'), src: innerV1.slice(0, 10) } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const work = records('basic').find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(innerV1);
+    reset();
+    // The working tree is inner v2, so only work differs from the fingerprint taken at v1.
+    expect(check(ctx, { strict: true })).toBe(1);
+    expect(out.filter((l) => l.includes('stale:'))).toEqual([
+      expect.stringContaining('src/app.c#work'),
+    ]);
+  });
+
   it('import --promote fills only missing references; promote is reproducible', () => {
     writeRun('r1', { test: 'basic', started: '2026-11-28T10:00:00Z' });
     writeRun('r2', { test: 'basic', started: '2026-11-28T12:00:00Z' });

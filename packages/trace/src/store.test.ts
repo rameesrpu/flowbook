@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { listRunDirs, readRun, resolveStore } from './store.js';
+import { listRunDirs, readManifest, readRun, readRunFiles, resolveStore } from './store.js';
 
 const sha = (b: Uint8Array | string): string =>
   `sha256:${createHash('sha256').update(b).digest('hex')}`;
@@ -39,7 +39,7 @@ function makeRun(store: string, o: Opts = {}): string {
     test: 't',
     verdict: 'pass',
     started: '2026-11-28T10:00:00Z',
-    commits: { '.': 'abc123' },
+    commits: { '.': 'abc1234' },
     dirty: false,
     capture: 'capture.bin',
     elf: elfRel,
@@ -90,6 +90,22 @@ describe('readRun', () => {
     const dir = makeRun(tmp());
     rmSync(join(dir, 'app.elf'));
     expect(() => readRun(dir)).toThrow('app.elf: cannot read');
+  });
+
+  it('rejects a commit that is not a hex SHA', () => {
+    for (const c of ['HEAD', 'main', 'abc123', 'ABCDEF1']) {
+      const dir = makeRun(tmp(), { extra: { commits: { '.': c } } });
+      expect(() => readRun(dir), c).toThrow(/run\.json: commits\.\.: use a hex commit SHA/);
+    }
+  });
+
+  it('reads the manifest without reading the other files', () => {
+    const dir = makeRun(tmp());
+    rmSync(join(dir, 'capture.bin'));
+    const head = readManifest(dir);
+    expect(head.manifest.run).toBe('run-1');
+    expect(head.manifestHash).toBe(readManifest(dir).manifestHash);
+    expect(() => readRunFiles(head)).toThrow('capture.bin: cannot read');
   });
 
   it('resolves elf relative to the run dir', () => {

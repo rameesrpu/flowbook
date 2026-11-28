@@ -690,10 +690,31 @@ export function summarizeWithBudget(
   const { tasks: full, deepest } = summarize(pass(), undefined);
   if (countSteps(full) <= opts.maxSteps) return { tasks: full };
   if (deepest === 0) return { tasks: full };
-  for (let d = deepest - 1; ; d--) {
-    const { tasks } = summarize(pass(), d);
-    if (d <= 0 || countSteps(tasks) <= opts.maxSteps) return { tasks, cutDepth: Math.max(d, 0) };
+  // The deepest cut depth whose step count fits, or 0 when none does. Cutting deeper keeps
+  // more calls, and items equal in shape at depth d+1 are equal at d too (the cut count is
+  // implied by the children), so the count grows with the depth and a binary search picks
+  // what a scan from the deepest level down would. Try deepest-1 first (the common case: one
+  // more pass), then bisect [0, deepest-2]: O(log depth) passes over the events. No early
+  // abort: folding can shrink a list late in a pass, so a running count is no lower bound.
+  const at = (d: number): TaskTree[] => summarize(pass(), d).tasks;
+  const fits = (tasks: TaskTree[]): boolean => countSteps(tasks) <= opts.maxSteps;
+  const first = at(deepest - 1);
+  if (fits(first) || deepest - 1 === 0) return { tasks: first, cutDepth: deepest - 1 };
+  let best: { tasks: TaskTree[]; d: number } | undefined;
+  let lo = 0;
+  let hi = deepest - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const tasks = at(mid);
+    if (fits(tasks)) {
+      best = { tasks, d: mid };
+      lo = mid + 1;
+    } else {
+      if (mid === 0) best ??= { tasks, d: 0 };
+      hi = mid - 1;
+    }
   }
+  return { tasks: best!.tasks, cutDepth: best!.d };
 }
 
 function valuesLabel(arg: string, values: number[]): string {
