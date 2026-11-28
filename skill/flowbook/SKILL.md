@@ -321,6 +321,28 @@ Write machines in `.flowbook/machines.jsonl` (`machine` and `scope` records; the
 
 Not read yet: designated-index rows (`[IDX] = {...}`), where the index is the source state.
 
+## Traces
+
+When the code under study is built with the `fbtrace` library (`clib/fbtrace`, see its README), a
+test run leaves a capture file. Decode it:
+
+```bash
+flowbook trace decode run.fbt --elf build/firmware.elf --out events.jsonl --strict
+```
+
+It writes JSONL events (function enters and exits, `FB_EVENT`, `FB_MARK`, host marks), each
+anchored to a `file + symbol` like a node, and prints a summary: counts, drops, corrupt frames,
+`unresolved` and `ambiguous` symbol lists. The ELF must be non-PIE and match the capture's build id.
+
+- An `instance` record in `.flowbook/config.jsonl` (`{"kind":"instance","event":"ar_open","arg":"handle"}`)
+  names the `FB_EVENT` argument that carries the connection or session id; decoded events get an
+  `instance` field.
+- `FB_EVENT`/`FB_MARK` statements are ignored by fingerprints, so adding them does not make nodes
+  stale.
+- Read the `unresolved` and `ambiguous` lists instead of guessing: functions defined in headers
+  come out unresolved, and an ambiguous name needs `sig`. Non-zero drops mean the timings and
+  sequences have gaps.
+
 ## Example
 
 See [references/example.jsonl](references/example.jsonl) for a complete, valid flow with a
