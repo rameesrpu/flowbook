@@ -20,6 +20,8 @@ export interface BuildElfOptions {
   machine: number;
   /** EI_DATA override (default 1 = little-endian). */
   eiData?: number;
+  /** e_type (default 2 = ET_EXEC). */
+  eType?: number;
   symbols: BuilderSymbol[];
   sections: BuilderSection[];
 }
@@ -164,7 +166,7 @@ export function buildElf(opts: BuildElfOptions): Uint8Array {
   const dv = new DataView(out.buffer);
 
   out.set([0x7f, 0x45, 0x4c, 0x46, is64 ? 2 : 1, opts.eiData ?? 1, 1], 0);
-  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(16, opts.eType ?? 2, true); // ET_EXEC by default
   dv.setUint16(18, opts.machine, true);
   dv.setUint32(20, 1, true);
   if (is64) {

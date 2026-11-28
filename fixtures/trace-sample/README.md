@@ -11,8 +11,9 @@ A synthetic, buildable C program in the shape of a small RTOS protocol stack, in
   `FB_EVENT(sm_set, from, to)`) and calls the app back.
 - `src/main.c` — starts both tasks, then `FB_MARK(startup_done)`; exits after the 50th callback.
 - `src/port.c` — not instrumented: the fbtrace port hooks and a tiny "RTOS" on POSIX threads. The
-  tasks share one CPU (a mutex they give up only when they block), so traced code never runs on two
-  threads at once and function call counts are the same every run (`expected-summary.json`).
+  port's `lock`/`unlock` are a mutex, which is all fbtrace needs to record from several threads.
+  The tasks also share one CPU (a mutex they give up only when they block), so the schedule and the
+  function call counts are the same every run (`expected-summary.json`).
 
 ```sh
 ./build.sh build                  # build/trace-sample, build/fbtrace-drain, ./compile_commands.json

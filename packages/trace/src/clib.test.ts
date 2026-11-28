@@ -21,6 +21,8 @@ const TESTS = [
   'enable_mask',
   'recursion_guard',
   'instrumented_lock',
+  'isr_in_unlock',
+  'generation',
   'skip_counted',
   'disabled_macros',
 ];
@@ -51,26 +53,32 @@ describe('fbtrace C library', () => {
     expect(run.stderr).toContain('FB__TOO_MANY_ARGS_max_4');
   });
 
-  it('compiles and passes its C unit tests', () => {
+  /** Builds the C unit tests (fbtrace.c with `libFlags`) and checks every test passes. */
+  function runCTests(tag: string, libFlags: string[]): void {
     requireGcc();
-
     const units: [string, string[]][] = [
-      ['fbtrace.c', []],
+      ['fbtrace.c', libFlags],
       ['test/test_fbtrace.c', []],
       ['test/instrumented_port.c', ['-finstrument-functions']],
       ['test/disabled_tu.c', ['-DFBTRACE_DISABLE']],
     ];
     const objects = units.map(([src, flags], i) => {
-      const obj = join(tmp, `${i}.o`);
+      const obj = join(tmp, `${tag}-${i}.o`);
       gcc([...flags, '-c', join(CLIB, src), '-o', obj]);
       return obj;
     });
-    const bin = join(tmp, 'test_fbtrace');
+    const bin = join(tmp, `test_fbtrace-${tag}`);
     gcc([...objects, '-o', bin]);
 
     const run = spawnSync(bin, [], { encoding: 'utf8' });
     expect(run.stderr).toBe('');
-    expect(run.status).toBe(0);
+    expect(run.status, run.stdout).toBe(0);
     for (const name of TESTS) expect(run.stdout).toContain(`ok ${name}\n`);
+  }
+
+  it('compiles and passes its C unit tests', () => runCTests('atomic', []), 60_000);
+
+  it('passes them with FBTRACE_NO_ATOMICS', () => {
+    runCTests('plain', ['-DFBTRACE_NO_ATOMICS']);
   }, 60_000);
 });

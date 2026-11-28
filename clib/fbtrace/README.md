@@ -10,17 +10,33 @@ beyond `<stdint.h>`: `fbtrace.h` and `fbtrace.c`. The working example is
 
 - **Port hooks stay uninstrumented.** `timestamp`, `context`, `context_name`, `lock` and `unlock`
   must live in files built without `-finstrument-functions` (or carry
-  `__attribute__((no_instrument_function))`). If they are instrumented, their re-entry into the
-  library is skipped and shows up as drops.
-- **One producer at a time per instance.** The library claims an internal busy flag before it calls
-  `lock`. A record that arrives while another is being written (an ISR in the tiny window around
-  `lock`, or another core or thread) is skipped and counted as a drop. On a single-core RTOS, a
-  `lock` that masks IRQs makes this window tiny. Producers on several cores need separate
-  instances, which v1 does not support. The Linux fixture emulates one CPU with a run mutex.
+  `__attribute__((no_instrument_function))`). An instrumented `timestamp`/`context`/`context_name`
+  re-enters the library; that re-entry is skipped and shows up as drops (with a non-recursive mutex
+  as `lock` it deadlocks instead). Instrumented `lock`/`unlock` would recurse, so `fbtrace_init`
+  detects them and returns -2.
+- **The lock serializes producers.** Every record takes `lock`, then an internal busy flag (a
+  recursion guard), writes, releases the flag and calls `unlock`. On a single-core RTOS, `lock`
+  masks interrupts: an ISR that fires meanwhile stays pending, runs inside `unlock` and is recorded
+  normally. Interrupts above the mask (above `configMAX_SYSCALL_INTERRUPT_PRIORITY` on FreeRTOS, or
+  an FIQ) still preempt the library: keep their code uninstrumented, or their records show up as
+  drops. Between threads (the Linux fixture), `lock` is a mutex. Without `lock`/`unlock`, a record
+  that arrives while another is being written is skipped and counted as a drop. Producers on
+  several cores sharing one ring need a lock that works across cores; v1 has no per-core rings.
+- **Init first.** Call `fbtrace_init` before other contexts trace. It returns 0; -1 for bad
+  arguments, too little or misaligned memory, or when another `fbtrace_init` is running; -2 when
+  `lock`/`unlock` are instrumented (tracing stays off).
 - **Non-PIE ELF.** `flowbook trace decode` maps recorded addresses to the ELF, so the firmware must
-  be linked at fixed addresses. Linux test programs need `-no-pie`.
-- **Memory.** `fbtrace_init` needs at least `32 + FBTRACE_MAX_FRAME` bytes. The data area is rounded
-  down to a power of two. For the memory-dump transport, size the ring to hold a whole test.
+  be linked at fixed addresses. Linux test programs need `-no-pie`. The decoder warns about an
+  `ET_DYN` (PIE) ELF, and `--strict` fails on it.
+- **Memory.** `fbtrace_init` needs at least `32 + 2 * FBTRACE_MAX_FRAME` bytes, and the data area
+  (rounded down to a power of two) must hold two maximum frames, so the smallest ring is 32 + 256
+  bytes. For the memory-dump transport, size the ring to hold a whole test.
+- **No exclusive accesses (`FBTRACE_NO_ATOMICS`).** By default the busy flag and the counters use
+  `__atomic` exchange/add (LDREX/STREX on ARMv7). If the first trace call hangs (exclusives on
+  memory without a global monitor, for example uncached or shared memory on a Cortex-R5), build
+  `fbtrace.c` with `-DFBTRACE_NO_ATOMICS`: those become plain volatile accesses, which is valid when
+  `lock` masks interrupts on one core. `head`/`tail` are always published with plain loads and
+  stores plus barriers.
 
 ## 1. Add it to the build
 
@@ -90,7 +106,14 @@ Rebuild whenever the instrumented code changes (the build id must change with th
 #include "task.h"
 #include "fbtrace.h"
 
-static uint64_t port_time(void) { return timer_read(); }  /* free-running counter */
+/* A free-running 32-bit counter, extended to 64 bits. Called only with the lock held. */
+static uint64_t port_time(void) {
+  static uint32_t last, high;
+  uint32_t now = timer_read();
+  if (now < last) high++; /* wrapped since the previous call */
+  last = now;
+  return ((uint64_t)high << 32) | now;
+}
 
 static uintptr_t port_context(void) {
   if (xPortIsInsideInterrupt()) return FBTRACE_ISR;  /* or the port's equivalent */
@@ -109,14 +132,15 @@ static const struct fbtrace_port port = {
 static uint32_t ring_mem[RING_BYTES / 4]; /* 4-byte aligned */
 
 void trace_start(void) {
-  fbtrace_init(ring_mem, sizeof ring_mem, &port); /* 0, or -1 on bad memory/port */
+  fbtrace_init(ring_mem, sizeof ring_mem, &port); /* 0; -1 bad memory/port; -2 see above */
   /* optional: fbtrace_enable(FBTRACE_CALLS | FBTRACE_EVENTS | FBTRACE_MARKS); default is all */
 }
 ```
 
-`timestamp` is required and must be monotonic at `clock_hz`; the other hooks may be `NULL`. Without
-`lock`/`unlock` the library relies on its busy flag alone. `fbtrace_header()` re-emits the header
-record (for example after a reader attaches late).
+`timestamp` is required and must be a monotonic 64-bit count at `clock_hz`; a 32-bit counter has to
+be extended as above (call it often enough that it never wraps twice between calls). The other
+hooks may be `NULL`. Without `lock`/`unlock` the library relies on its busy flag alone.
+`fbtrace_header()` re-emits the header record (for example after a reader attaches late).
 
 ## 5. Shared memory with a Linux core
 
@@ -151,7 +175,8 @@ fbtrace-drain --mem /dev/mem --offset a0000000 --size 1048576 \
               --out run.fbt --control /tmp/fbtrace.ctl --sync-ms 1000 &
 ```
 
-`--offset` is hex, `--size` is the whole ring including the 32-byte header, `--sync-ms` is the
+`--offset` is hex and must be 4-byte aligned (the drain reads the ring with aligned 32-bit loads
+only), `--size` is the whole ring including the 32-byte header, `--sync-ms` is the
 period of the `sync` hostmarks (0 disables them), `--poll-us` the poll interval. The harness steers
 it through the control FIFO, one line per command:
 
@@ -161,8 +186,11 @@ echo "cut test_17.fbt"    > /tmp/fbtrace.ctl   # finish the current frame, start
 echo "stop"               > /tmp/fbtrace.ctl   # drain what is left and exit (SIGTERM does too)
 ```
 
-`cut` starts the new file with the last header record, so every file decodes on its own. Exit codes:
-0 clean stop, 2 no usable ring, 1 other errors.
+`cut` starts the new file with the last header record, so every file decodes on its own. Every file
+also carries a `dropped <n>` hostmark (the ring's dropped total) after its header and at its end, so
+drops that no later record reported still show in the decoded summary. If the target restarts and
+calls `fbtrace_init` on the ring again, the drain notices the new `generation` and keeps writing the
+new run to the current file. Exit codes: 0 clean stop, 2 no usable ring, 1 other errors.
 
 ## 6. Memory dump
 
@@ -179,7 +207,8 @@ dump binary memory test_17.ring &ring_mem ((char *)&ring_mem + sizeof ring_mem)
 pnpm flowbook trace decode test_17.ring --elf build/firmware.elf --root .
 ```
 
-A ring that wrapped keeps only the newest bytes, so size it for a whole test.
+A full ring keeps the oldest records and drops new ones (counted in the summary), so size it for a
+whole test.
 
 ## 7. UART
 
@@ -253,5 +282,5 @@ pnpm flowbook trace decode run.fbt --elf build/firmware.elf --root . \
 ```
 
 `--out` writes the events as JSONL, `--json` prints the summary as JSON, and `--strict` exits 1 when
-anything is unresolved, ambiguous, dropped or corrupt. Check `drops 0` and the `ticks/record` line
-in the summary before trusting timings.
+anything is unresolved, ambiguous, dropped or corrupt, or the ELF is PIE. Check `drops 0` and the
+`ticks/record` line (the measured cost of one record) in the summary before trusting timings.

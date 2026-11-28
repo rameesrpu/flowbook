@@ -14,12 +14,38 @@
 
 #define FB_NOINST __attribute__((no_instrument_function))
 
-/* FBTRACE_READER_ONLY keeps just fbtrace_ring_read (used by fbtrace-drain). */
+/* FBTRACE_READER_ONLY keeps just fbtrace_ring_read. */
 #ifndef FBTRACE_READER_ONLY
+
+/*
+ * Head/tail publication always uses plain-width __atomic loads/stores with
+ * acquire/release (a normal LDR/STR plus a barrier on ARM). The read-modify-
+ * write counters (busy, skipped, dropped) use __atomic exchange/add, which
+ * compile to LDREX/STREX on ARMv7; FBTRACE_NO_ATOMICS turns them into plain
+ * volatile accesses, valid when the port lock masks interrupts on one core.
+ */
+#ifdef FBTRACE_NO_ATOMICS
+FB_NOINST static uint32_t xchg_u32(uint32_t *p, uint32_t v) {
+  volatile uint32_t *q = p;
+  uint32_t old = *q;
+  *q = v;
+  return old;
+}
+#define XCHG(p, v) xchg_u32((p), (v))
+#define ADD(p, v) (*(volatile uint32_t *)(p) += (v))
+#define LOAD(p) (*(volatile uint32_t *)(p))
+#define CLEAR(p) (*(volatile uint32_t *)(p) = 0u)
+#else
+#define XCHG(p, v) __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
+#define ADD(p, v) ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
+#define LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define CLEAR(p) __atomic_store_n((p), 0u, __ATOMIC_RELEASE)
+#endif
 
 #define RING_MAGIC 0x52544246u /* "FBTR" little-endian */
 #define FORMAT_VERSION 1u
 #define RING_HEADER 32u
+#define MIN_DATA (2u * FBTRACE_MAX_FRAME)
 #define CTX_SLOTS 32u
 #define CTX_ISR 254u
 #define CTX_OTHER 255u
@@ -35,8 +61,9 @@ static struct {
   struct fbtrace_ring *ring;
   const struct fbtrace_port *port;
   uint32_t mask;
-  uint32_t busy;    /* claimed (atomic exchange) while the library runs */
-  uint32_t skipped; /* records skipped because busy was held; folded into pending */
+  uint32_t busy;    /* recursion guard, claimed under the port lock */
+  uint32_t skipped; /* records skipped since the last writer reported them */
+  uint32_t probe;   /* re-entries seen while fbtrace_init holds busy */
   uint32_t pending; /* records dropped since the last drop frame was written */
   uint64_t cost_ticks;
   uint32_t nctx, last;
@@ -95,20 +122,15 @@ FB_NOINST static uint32_t frame_encode(const struct buf *p, uint8_t *out) {
 
 /* ---- ring ------------------------------------------------------------ */
 
-/* Counts n lost records: the ring was full, or busy was held (skips). */
-FB_NOINST static void count_drops(uint32_t n) {
-  S.pending += n;
-  __atomic_store_n(&S.ring->dropped, S.ring->dropped + n, __ATOMIC_RELAXED);
-}
-
 /*
  * Writes one frame (preceded by a pending drop frame, if any). Caller holds
- * the lock and the busy flag. Returns 1 if written, 0 if dropped.
+ * the lock and the busy flag. Returns 1 if written, 0 if dropped. A tail that
+ * is ahead of head (a reader wrote a stale value) counts as a full ring.
  */
 FB_NOINST static int ring_put(const struct buf *p, uint64_t t) {
   struct fbtrace_ring *r = S.ring;
   uint8_t frame[FBTRACE_MAX_FRAME], drop[FBTRACE_MAX_FRAME];
-  uint32_t flen = frame_encode(p, frame), dlen = 0, head, tail, mask, i;
+  uint32_t flen = frame_encode(p, frame), dlen = 0, head, used, mask, i;
 
   if (S.pending) {
     struct buf d;
@@ -120,9 +142,10 @@ FB_NOINST static int ring_put(const struct buf *p, uint64_t t) {
   }
 
   head = r->head;
-  tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
-  if (flen + dlen > r->size - (head - tail)) {
-    count_drops(1);
+  used = head - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+  if (used > r->size || flen + dlen > r->size - used) {
+    S.pending++;
+    ADD(&r->dropped, 1u);
     return 0;
   }
 
@@ -135,30 +158,43 @@ FB_NOINST static int ring_put(const struct buf *p, uint64_t t) {
 }
 
 /*
- * Claims the library, then takes the port lock. The busy flag is claimed
- * before any hook runs, so a hook that is itself instrumented (or an ISR that
- * preempts the library) returns at once; that skip is counted and reported
- * as a drop by the next writer. Returns 0 when the caller must not write.
+ * Takes the port lock, then claims the busy flag. The lock serializes
+ * producers (tasks, ISRs below the mask, threads); busy only catches
+ * re-entry from a port hook that is instrumented anyway. Such a skip is
+ * added to the ring's dropped total at once and reported in the next drop
+ * record. Returns the port to pass to lib_leave, or 0 when the caller must
+ * not write.
  */
-FB_NOINST static int lib_enter(uint32_t *state) {
+FB_NOINST static const struct fbtrace_port *lib_enter(uint32_t *state) {
+  const struct fbtrace_port *pt;
+  struct fbtrace_ring *r = S.ring;
   uint32_t n;
-  if (__atomic_exchange_n(&S.busy, 1u, __ATOMIC_ACQUIRE)) {
-    if (S.ring) __atomic_fetch_add(&S.skipped, 1u, __ATOMIC_RELAXED);
+  if (!r) {
+    if (LOAD(&S.busy)) ADD(&S.probe, 1u); /* fbtrace_init is probing the hooks */
     return 0;
   }
-  if (!S.ring) {
-    __atomic_store_n(&S.busy, 0u, __ATOMIC_RELEASE);
+  pt = S.port;
+  *state = pt->lock ? pt->lock() : 0;
+  if (XCHG(&S.busy, 1u)) {
+    ADD(&S.skipped, 1u);
+    ADD(&r->dropped, 1u);
+    if (pt->unlock) pt->unlock(*state);
     return 0;
   }
-  *state = S.port->lock ? S.port->lock() : 0;
-  n = __atomic_exchange_n(&S.skipped, 0u, __ATOMIC_RELAXED);
-  if (n) count_drops(n);
-  return 1;
+  if (S.ring != r) { /* re-initialised (or stopped) while we waited for the lock */
+    CLEAR(&S.busy);
+    if (pt->unlock) pt->unlock(*state);
+    return 0;
+  }
+  n = XCHG(&S.skipped, 0u);
+  S.pending += n;
+  return pt;
 }
 
-FB_NOINST static void lib_leave(uint32_t state) {
-  if (S.port->unlock) S.port->unlock(state);
-  __atomic_store_n(&S.busy, 0u, __ATOMIC_RELEASE);
+/* Releases busy before unlock(): an interrupt taken inside unlock() is recorded. */
+FB_NOINST static void lib_leave(const struct fbtrace_port *pt, uint32_t state) {
+  CLEAR(&S.busy);
+  if (pt->unlock) pt->unlock(state);
 }
 
 /* Maps the current context to its small id, announcing new handles. */
@@ -198,79 +234,122 @@ FB_NOINST static uint64_t begin_record(struct buf *p, uint8_t kind_byte) {
 }
 
 FB_NOINST static void emit_call(uint8_t kind, void *fn) {
+  const struct fbtrace_port *pt;
   struct buf p;
   uint32_t st;
   uint64_t t;
-  if (!(S.mask & FBTRACE_CALLS) || !lib_enter(&st)) return;
+  if (!(S.mask & FBTRACE_CALLS) || !(pt = lib_enter(&st))) return;
   t = begin_record(&p, kind);
   put_varint(&p, (uintptr_t)fn);
   ring_put(&p, t);
-  lib_leave(st);
+  lib_leave(pt, st);
 }
 
 /* ---- public API ------------------------------------------------------ */
 
 FB_NOINST static void write_header(void);
 
-FB_NOINST int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_port *port) {
-  struct fbtrace_ring *r = (struct fbtrace_ring *)mem;
-  uint32_t size = 1, st, i;
-  uint64_t t_start, t_end;
-  uint8_t scratch[FBTRACE_MAX_FRAME];
+/*
+ * cost_ticks: the mean time of one full event write (lock, hooks, encoding
+ * and the copy into the ring), measured over COST_SAMPLES writes into
+ * r->data. head is not published, so no reader sees these bytes. Like every
+ * timestamp call, the two around the loop are made with the lock held.
+ */
+FB_NOINST static uint64_t locked_time(const struct fbtrace_port *port) {
+  uint32_t st = port->lock ? port->lock() : 0;
+  uint64_t t = port->timestamp();
+  if (port->unlock) port->unlock(st);
+  return t;
+}
+
+FB_NOINST static uint64_t measure_cost(const struct fbtrace_port *port, struct fbtrace_ring *r,
+                                       uint32_t size) {
+  uint8_t frame[FBTRACE_MAX_FRAME];
+  uint32_t i, k, flen, at = 0, st;
+  uint64_t t_start = locked_time(port), t;
+  uintptr_t h;
   struct buf p;
-
-  if (!mem || ((uintptr_t)mem & 3u) || !port || !port->timestamp ||
-      mem_bytes < RING_HEADER + FBTRACE_MAX_FRAME)
-    return -1;
-  while (size <= (mem_bytes - RING_HEADER) / 2 && size < 0x80000000u) size <<= 1;
-
-  /* Claim the library before any hook runs (see lib_enter). */
-  if (__atomic_exchange_n(&S.busy, 1u, __ATOMIC_ACQUIRE)) return -1;
-  S.ring = 0; /* skips while there is no ring are not counted */
-  S.port = port;
-  S.mask = FBTRACE_ALL;
-  S.pending = 0;
-  S.nctx = S.last = 0;
-  for (i = 0; i < CTX_SLOTS; i++) S.ctx[i] = 0;
-  st = port->lock ? port->lock() : 0;
-
-  r->magic = 0;
-  r->version = FORMAT_VERSION;
-  r->size = size;
-  r->head = 0;
-  r->tail = 0;
-  r->dropped = 0;
-  r->reserved[0] = r->reserved[1] = 0;
-
-  /* cost_ticks: mean time to build and encode a full event frame. */
-  t_start = port->timestamp();
   for (i = 0; i < COST_SAMPLES; i++) {
+    st = port->lock ? port->lock() : 0;
+    t = port->timestamp();
+    h = port->context ? port->context() : 0;
     p.n = 0;
     put_u8(&p, (uint8_t)(K_EVENT | (4u << 4)));
-    put_varint(&p, i);
-    put_varint(&p, t_start + i);
+    put_varint(&p, h == FBTRACE_ISR ? CTX_ISR : 0u);
+    put_varint(&p, t);
     put_varint(&p, (uintptr_t)&S);
     put_varint(&p, 0xFFFFFFFFu - i);
     put_varint(&p, i << 20);
     put_varint(&p, i << 10);
     put_varint(&p, i);
-    frame_encode(&p, scratch);
+    flen = frame_encode(&p, frame);
+    for (k = 0; k < flen; k++) r->data[(at++) & (size - 1)] = frame[k];
+    if (port->unlock) port->unlock(st);
   }
-  t_end = port->timestamp();
-  S.cost_ticks = (t_end - t_start) / COST_SAMPLES;
+  return (locked_time(port) - t_start) / COST_SAMPLES;
+}
 
+FB_NOINST int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_port *port) {
+  struct fbtrace_ring *r = (struct fbtrace_ring *)mem;
+  uint32_t size = 1, st, gen, i;
+  uint64_t cost;
+
+  if (!mem || ((uintptr_t)mem & 3u) || !port || !port->timestamp ||
+      mem_bytes < RING_HEADER + MIN_DATA)
+    return -1;
+  while (size <= (mem_bytes - RING_HEADER) / 2 && size < 0x80000000u) size <<= 1;
+  if (size < MIN_DATA) return -1;
+
+  /*
+   * Hold busy with no ring set: producers return at once, and a hook that
+   * re-enters the library is counted in S.probe. Instrumented lock/unlock
+   * would recurse forever once the ring is live, so they are refused.
+   */
+  if (XCHG(&S.busy, 1u)) return -1;
+  S.ring = 0; /* records made while there is no ring are not counted */
+  S.mask = FBTRACE_ALL;
+  CLEAR(&S.probe);
+  if (port->lock) {
+    st = port->lock();
+    if (port->unlock) port->unlock(st);
+  }
+  if (LOAD(&S.probe)) {
+    CLEAR(&S.busy);
+    return -2;
+  }
+
+  /* A valid ring gets a new generation so a running reader notices the restart. */
+  gen = __atomic_load_n(&r->magic, __ATOMIC_ACQUIRE) == RING_MAGIC ? r->generation + 1u : 1u;
+  __atomic_store_n(&r->magic, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&r->generation, gen, __ATOMIC_RELEASE);
+  /* A reader must see the new generation before any data byte changes. */
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  cost = measure_cost(port, r, size);
+
+  st = port->lock ? port->lock() : 0;
+  S.port = port;
+  S.pending = 0;
+  S.cost_ticks = cost;
+  S.nctx = S.last = 0;
+  for (i = 0; i < CTX_SLOTS; i++) S.ctx[i] = 0;
+  r->version = FORMAT_VERSION;
+  r->size = size;
+  r->head = 0;
+  r->tail = 0;
+  r->dropped = 0;
+  r->reserved = 0;
   __atomic_store_n(&r->magic, RING_MAGIC, __ATOMIC_RELEASE);
-  __atomic_store_n(&S.skipped, 0u, __ATOMIC_RELAXED);
+  CLEAR(&S.skipped);
   S.ring = r;
-  write_header(); /* still inside the claim, so the header is the first record */
+  write_header(); /* still holding lock and busy, so the header is the first record */
+  CLEAR(&S.busy);
   if (port->unlock) port->unlock(st);
-  __atomic_store_n(&S.busy, 0u, __ATOMIC_RELEASE);
   return 0;
 }
 
 FB_NOINST void fbtrace_enable(uint32_t mask) { S.mask = mask & FBTRACE_ALL; }
 
-/* Writes the header record. Caller holds busy (and the lock). */
+/* Writes the header record. Caller holds the lock and busy. */
 FB_NOINST static void write_header(void) {
   struct buf p;
   uint64_t t0 = S.port->timestamp();
@@ -286,19 +365,21 @@ FB_NOINST static void write_header(void) {
 }
 
 FB_NOINST void fbtrace_header(void) {
+  const struct fbtrace_port *pt;
   uint32_t st;
-  if (!lib_enter(&st)) return;
+  if (!(pt = lib_enter(&st))) return;
   write_header();
-  lib_leave(st);
+  lib_leave(pt, st);
 }
 
 FB_NOINST void fbtrace_event_(const struct fbtrace_desc *d, unsigned n, uint32_t a0, uint32_t a1,
                               uint32_t a2, uint32_t a3) {
+  const struct fbtrace_port *pt;
   struct buf p;
   uint32_t st, args[4];
   uint64_t t;
   unsigned i;
-  if (!(S.mask & FBTRACE_EVENTS) || !lib_enter(&st)) return;
+  if (!(S.mask & FBTRACE_EVENTS) || !(pt = lib_enter(&st))) return;
   if (n > 4) n = 4;
   args[0] = a0;
   args[1] = a1;
@@ -308,18 +389,19 @@ FB_NOINST void fbtrace_event_(const struct fbtrace_desc *d, unsigned n, uint32_t
   put_varint(&p, (uintptr_t)d);
   for (i = 0; i < n; i++) put_varint(&p, args[i]);
   ring_put(&p, t);
-  lib_leave(st);
+  lib_leave(pt, st);
 }
 
 FB_NOINST void fbtrace_mark_(const struct fbtrace_desc *d) {
+  const struct fbtrace_port *pt;
   struct buf p;
   uint32_t st;
   uint64_t t;
-  if (!(S.mask & FBTRACE_MARKS) || !lib_enter(&st)) return;
+  if (!(S.mask & FBTRACE_MARKS) || !(pt = lib_enter(&st))) return;
   t = begin_record(&p, K_MARK);
   put_varint(&p, (uintptr_t)d);
   ring_put(&p, t);
-  lib_leave(st);
+  lib_leave(pt, st);
 }
 
 #endif /* !FBTRACE_READER_ONLY */

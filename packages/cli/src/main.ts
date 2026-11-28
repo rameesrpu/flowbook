@@ -2,7 +2,7 @@ import { dirname, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { findRoot, Resolver } from '@flowbook/resolver';
-import { check, resolve, sites, stale, stamp, states, traceDecode } from './commands.js';
+import { check, errorLine, resolve, sites, stale, stamp, states, traceDecode } from './commands.js';
 import { consoleIo } from './io.js';
 
 const HELP = `flowbook — validate and maintain .flowbook flow diagrams
@@ -22,7 +22,8 @@ Usage:
 
 Options:
   --root <dir>   repository root (default: nearest parent containing .flowbook/)
-  --strict       treat stale nodes as errors (for CI)
+  --strict       check: treat stale nodes as errors (for CI); trace decode: exit 1 on
+                 unresolved or ambiguous functions, drops, corrupt frames or a PIE ELF
   --elf <file>   firmware ELF the capture was recorded from (trace decode)
   --out <file>   write decoded events as JSONL (trace decode)
   --compile-commands <file>
@@ -101,7 +102,7 @@ async function main(argv: string[]): Promise<number> {
 main(process.argv.slice(2)).then(
   (code) => process.exit(code),
   (e: unknown) => {
-    consoleIo.err(`error: ${e instanceof Error ? e.message : String(e)}`);
+    consoleIo.err(errorLine(e));
     process.exit(2);
   },
 );

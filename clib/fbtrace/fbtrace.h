@@ -1,6 +1,6 @@
 /*
  * fbtrace: a tiny trace recorder for Flowbook. Writes capture format v1
- * (see FORMAT.md) into a lock-free single-producer ring in memory.
+ * (see FORMAT.md) into a single-producer ring in memory.
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Ramees Puzakkal
@@ -24,12 +24,24 @@ extern "C" {
 /*
  * Target-specific hooks. timestamp is required; the rest are optional.
  *
+ * timestamp must be monotonic and 64 bits wide at clock_hz (extend a 32-bit
+ * counter in the hook; it is called with the lock held).
+ *
+ * Every record takes lock, then a busy flag, writes, releases busy and
+ * calls unlock. lock/unlock serialize producers: mask interrupts on a single
+ * core, or use a mutex between threads. An interrupt that arrives while
+ * masked is taken inside unlock() and recorded normally. Interrupts above the
+ * mask (for example above configMAX_SYSCALL_INTERRUPT_PRIORITY, or an FIQ)
+ * still preempt the library: keep them uninstrumented, or their records
+ * show up as drops. Without lock/unlock, concurrent records are skipped and
+ * counted as drops instead.
+ *
  * Hooks must not be instrumented (build them without -finstrument-functions
- * or mark them __attribute__((no_instrument_function))). The library holds a
- * single busy flag while it runs: a record made while it is held (by a hook
- * that is instrumented anyway, an ISR that preempts the library, or another
- * core) is skipped and counted as a drop, so it never recurses or corrupts
- * the ring. lock/unlock should mask interrupts so ISR records are not lost.
+ * or mark them __attribute__((no_instrument_function))). Re-entry from an
+ * instrumented timestamp/context/context_name hook is caught by the busy
+ * flag and counted as a drop (with a non-recursive mutex as lock it would
+ * deadlock instead). Instrumented lock/unlock are detected by fbtrace_init,
+ * which then returns -2.
  */
 struct fbtrace_port {
   uint64_t (*timestamp)(void);
@@ -47,15 +59,23 @@ struct fbtrace_desc {
   const char *func;
 };
 
-/* Ring header (32 bytes), followed by `size` data bytes. */
+/* Ring header (32 bytes), followed by `size` data bytes. See FORMAT.md. */
 struct fbtrace_ring {
-  uint32_t magic, version, size, head, tail, dropped, reserved[2];
+  uint32_t magic, version, size, head, tail, dropped;
+  uint32_t generation; /* incremented by every fbtrace_init on this memory */
+  uint32_t reserved;
   uint8_t data[];
 };
 
 extern const char fbtrace_build_id[]; /* defined by the user's build */
 
-/* mem: 4-byte aligned, at least 32 + FBTRACE_MAX_FRAME bytes. Returns 0 or -1. */
+/*
+ * mem: 4-byte aligned, at least 32 + 2 * FBTRACE_MAX_FRAME bytes, and the
+ * data area (mem_bytes - 32 rounded down to a power of two) must hold two
+ * maximum frames, so at least 32 + 256 bytes in practice. Call it before
+ * other contexts trace. Returns 0; -1 on bad arguments, size or alignment, or
+ * when the library is busy; -2 when the port's lock/unlock are instrumented.
+ */
 int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_port *port);
 void fbtrace_enable(uint32_t mask); /* default after init: FBTRACE_ALL */
 void fbtrace_header(void);          /* (re-)emit the header record */

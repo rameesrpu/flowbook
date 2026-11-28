@@ -209,6 +209,41 @@ describe('decode', () => {
     expect(events.map((e) => e.depth)).toEqual([1, undefined, 1, 1]);
   });
 
+  it("takes drops from the drain's dropped hostmarks", () => {
+    const run = (...parts: number[][]) =>
+      decode({ capture: cap(...parts), elf: testElf(), anchorOf, instances: [] });
+    // A drop nobody reported in a drop record: only the totals show it.
+    const tail = run(
+      header(),
+      encHostmark(1n, 'dropped 3'),
+      encDrop(1100n, 1),
+      encEnter(0, 1110n, A),
+      encExit(0, 1120n, A),
+      encHostmark(2n, 'dropped 10'),
+    );
+    expect(tail.summary.drops).toBe(7);
+    expect(tail.events.filter((e) => e.kind === 'hostmark').map((e) => e.text)).toEqual([
+      'dropped 3',
+      'dropped 10',
+    ]);
+    // Drop records beyond the totals still win.
+    expect(run(header(), encHostmark(1n, 'dropped 0'), encDrop(1100n, 4)).summary.drops).toBe(4);
+    // A total that goes down is a restarted ring: it counts from 0 again.
+    const restart = run(
+      header(),
+      encHostmark(1n, 'dropped 5'),
+      encHostmark(2n, 'dropped 9'),
+      header(),
+      encHostmark(3n, 'dropped 0'),
+      encHostmark(4n, 'dropped 2'),
+    );
+    expect(restart.summary.drops).toBe(6);
+    // Other hostmarks and a single total change nothing.
+    expect(
+      run(header(), encHostmark(1n, 'dropped 8'), encHostmark(2n, 'dropped x')).summary.drops,
+    ).toBe(0);
+  });
+
   it('pops down to a matching frame and counts open frames', () => {
     const { events, summary } = decode({
       capture: cap(

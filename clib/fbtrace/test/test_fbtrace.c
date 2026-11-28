@@ -66,6 +66,47 @@ static uintptr_t reentrant_context(void) {
 static const struct fbtrace_port reentrant_port = {
     fake_timestamp, 1000000u, reentrant_context, fake_context_name, 0, 0};
 
+/*
+ * A port whose lock masks a fake interrupt. An interrupt raised while masked
+ * stays pending and is taken inside unlock(), as on a real core when the mask
+ * is restored. The timestamp hook raises one when irq_arm is set.
+ */
+static int irq_masked, irq_pending, irq_arm, isr_runs;
+static void fake_isr(void) {
+  uintptr_t saved = cur_ctx;
+  cur_ctx = FBTRACE_ISR;
+  FB_EVENT(ev_isr, (uint32_t)isr_runs);
+  __cyg_profile_func_enter((void *)0x5000, 0); /* the ISR's call tree */
+  __cyg_profile_func_exit((void *)0x5000, 0);
+  isr_runs++;
+  cur_ctx = saved;
+}
+static uint64_t irq_timestamp(void) {
+  if (irq_arm) {
+    irq_arm = 0;
+    if (irq_masked)
+      irq_pending = 1;
+    else
+      fake_isr();
+  }
+  return clock_now++;
+}
+static uint32_t irq_lock(void) {
+  uint32_t s = (uint32_t)irq_masked;
+  irq_masked = 1;
+  return s;
+}
+static void irq_unlock(uint32_t s) {
+  irq_masked = (int)s;
+  if (!irq_masked && irq_pending) {
+    irq_pending = 0;
+    fake_isr();
+  }
+}
+
+static const struct fbtrace_port irq_port = {
+    irq_timestamp, 1000000u, fake_context, fake_context_name, irq_lock, irq_unlock};
+
 /* 32-byte ring header + up to 8 KiB of data, 8-byte aligned. */
 static uint64_t mem_words[(32 + 8192) / 8];
 static struct fbtrace_ring *const ring_ptr = (struct fbtrace_ring *)(void *)mem_words;
@@ -191,9 +232,10 @@ static void test_header_first(void) {
   CHECK(fr.f[0] == 1);
   CHECK(fr.f[1] == sizeof(void *));
   CHECK(fr.f[2] == 1000000u);
-  /* The fake clock gives 1000 and 1001 around the 32 encodings, then t0. */
-  CHECK(fr.f[3] == 0); /* cost_ticks = (1001 - 1000) / 32 */
-  CHECK(fr.f[4] == 1002);
+  /* Each of the 32 timed writes reads the clock once: 1000, 1001..1032, 1033. */
+  CHECK(fr.f[3] == 1); /* cost_ticks = (1033 - 1000) / 32 */
+  CHECK(fr.f[4] == 1034);
+  CHECK(RING->generation == 1); /* generation: fresh memory starts at 1 */
   CHECK(fr.slen == strlen(fbtrace_build_id));
   CHECK(memcmp(fr.str, fbtrace_build_id, fr.slen) == 0);
   CHECK(!next_frame(&fr));
@@ -256,22 +298,36 @@ static void test_event_zero_args(void) {
 }
 
 static void test_init_args(void) {
-  static uint64_t small[(32 + FBTRACE_MAX_FRAME) / 8 + 1];
+  static uint64_t small[(32 + 256) / 8 + 1];
   struct fbtrace_ring *const small_ring = (struct fbtrace_ring *)(void *)small;
   CHECK(fbtrace_init(0, 1024, &port) == -1);
-  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME, 0) == -1);
-  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME - 1, &port) == -1);
-  CHECK(fbtrace_init((uint8_t *)small + 1, 32 + FBTRACE_MAX_FRAME, &port) == -1);
-  CHECK(fbtrace_init(small, 32 + FBTRACE_MAX_FRAME, &port) == 0);
-  CHECK(small_ring->size == 64);
+  CHECK(fbtrace_init(small, 32 + 256, 0) == -1);
+  CHECK(fbtrace_init(small, 32 + 2 * FBTRACE_MAX_FRAME - 1, &port) == -1);
+  /* 2 frames fit, but the power-of-two data area (128) does not hold them. */
+  CHECK(fbtrace_init(small, 32 + 2 * FBTRACE_MAX_FRAME, &port) == -1);
+  CHECK(fbtrace_init(small, 32 + 255, &port) == -1);
+  CHECK(fbtrace_init((uint8_t *)small + 1, 32 + 256, &port) == -1);
+  CHECK(fbtrace_init(small, 32 + 256, &port) == 0);
+  CHECK(small_ring->size == 256);
+}
+
+static void test_generation(void) {
+  setup(1024, &port);
+  CHECK(RING->generation == 1);
+  CHECK(fbtrace_init(mem_words, 32u + 1024, &port) == 0); /* re-init: magic was valid */
+  CHECK(RING->generation == 2);
+  CHECK(RING->head != 0 && RING->tail == 0); /* fresh stream, header first */
+  RING->magic = 0;                           /* not a ring any more */
+  CHECK(fbtrace_init(mem_words, 32u + 1024, &port) == 0);
+  CHECK(RING->generation == 1);
 }
 
 static void test_drop_then_recover(void) {
   struct frame fr;
   int i;
   uint32_t dropped;
-  setup(FBTRACE_MAX_FRAME, &port); /* smallest ring: 64 data bytes */
-  CHECK(RING->size == 64);
+  setup(256, &port); /* smallest ring */
+  CHECK(RING->size == 256);
   for (i = 0; i < 100 && RING->dropped == 0; i++) FB_EVENT(ev_fill, (uint32_t)i);
   dropped = RING->dropped;
   CHECK(dropped > 0);
@@ -291,7 +347,7 @@ static void test_drop_then_recover(void) {
 static void test_wrap_buffer_end(void) {
   struct frame fr;
   uint32_t i;
-  setup(128, &port);
+  setup(256, &port);
   drain();
   for (i = 0; i < 200; i++) {
     FB_EVENT(ev_wrap, i, i * 7u, 0xFFFFFFFFu - i, 0x80808080u);
@@ -303,7 +359,7 @@ static void test_wrap_buffer_end(void) {
     CHECK(fr.f[5] == 0xFFFFFFFFu - i && fr.f[6] == 0x80808080u);
   }
   CHECK(RING->dropped == 0);
-  CHECK(RING->head > 3 * 128); /* wrapped the buffer several times */
+  CHECK(RING->head > 3 * 256); /* wrapped the buffer several times */
 }
 
 static void test_wrap_counter(void) {
@@ -382,29 +438,46 @@ static void test_recursion_guard(void) {
     if (fr.kind == 7) drops += fr.f[1];
   }
   CHECK(enters == 1 && exits == 1);
-  /* The hook's own enter/exit calls were skipped and reported as drops. */
-  CHECK(drops > 0 && drops == RING->dropped);
+  /*
+   * The hook's own enter/exit calls were skipped and reported as drops. The
+   * ring's total also counts the skips no later record has reported yet.
+   */
+  CHECK(drops > 0 && drops <= RING->dropped);
 }
 
 static void test_instrumented_lock(void) {
-  struct frame fr;
-  int events = 0;
-  uint64_t drops = 0;
   inst_lock_calls = inst_unlock_calls = 0;
-  setup(1024, &inst_lock_port);
+  memset(mem_words, 0xAA, sizeof mem_words);
+  CHECK(fbtrace_init(mem_words, 32u + 1024, &inst_lock_port) == -2);
   CHECK(inst_lock_depth == 0 && inst_lock_calls == 1 && inst_unlock_calls == 1);
-  stream_len = stream_pos = 0;
-  CHECK(next_frame(&fr) && fr.kind == 1); /* header still first */
-  FB_EVENT(ev_locked, 9u);
-  FB_EVENT(ev_locked, 10u);
-  CHECK(inst_lock_depth == 0 && inst_lock_calls == 3 && inst_unlock_calls == 3);
+  CHECK(RING->magic != 0x52544246u); /* the ring was not touched */
+  FB_EVENT(ev_locked, 9u);           /* the library stays off: no lock, no record */
+  __cyg_profile_func_enter((void *)0x1234, 0);
+  CHECK(inst_lock_calls == 1 && inst_unlock_calls == 1);
+}
+
+/* An interrupt taken inside unlock() is recorded, not skipped. */
+static void test_isr_in_unlock(void) {
+  struct frame fr;
+  unsigned i;
+  int task_events = 0, isr_events = 0, isr_calls = 0;
+  irq_masked = irq_pending = irq_arm = isr_runs = 0;
+  setup(8192, &irq_port);
+  drain();
+  for (i = 0; i < 10; i++) {
+    irq_arm = 1;
+    FB_EVENT(ev_task, i);
+  }
+  CHECK(isr_runs == 10 && !irq_masked && !irq_pending);
   while (next_frame(&fr)) {
     CHECK(!fr.bad);
-    if (fr.kind == 4) CHECK(fr.f[3] == 9u + (unsigned)events++);
-    if (fr.kind == 7) drops += fr.f[1];
+    CHECK(fr.kind != 7);
+    if (fr.kind == 4 && fr.f[0] == 254) isr_events++;
+    else if (fr.kind == 4) task_events++;
+    if (fr.kind == 2 && fr.f[0] == 254 && fr.f[2] == 0x5000) isr_calls++;
   }
-  CHECK(events == 2);
-  CHECK(drops > 0 && drops == RING->dropped);
+  CHECK(task_events == 10 && isr_events == 10 && isr_calls == 10);
+  CHECK(RING->dropped == 0);
 }
 
 static void test_skip_counted(void) {
@@ -417,7 +490,7 @@ static void test_skip_counted(void) {
   CHECK(next_frame(&fr) && fr.kind == 6);
   CHECK(next_frame(&fr) && fr.kind == 4 && fr.f[3] == 2);
   CHECK(!next_frame(&fr));
-  CHECK(RING->dropped == 0); /* the skip is folded in by the next writer */
+  CHECK(RING->dropped == 1); /* counted at once; reported by the next writer */
   FB_EVENT(ev_next, 3u);
   CHECK(RING->dropped == 1);
   CHECK(next_frame(&fr) && !fr.bad && fr.kind == 7 && fr.f[1] == 1);
@@ -457,6 +530,8 @@ int main(void) {
   RUN(enable_mask);
   RUN(recursion_guard);
   RUN(instrumented_lock);
+  RUN(isr_in_unlock);
+  RUN(generation);
   RUN(skip_counted);
   RUN(disabled_macros);
   return failures ? 1 : 0;

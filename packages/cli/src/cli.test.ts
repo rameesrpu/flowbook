@@ -480,7 +480,7 @@ describe('trace decode', () => {
   const STR = 0x4000;
 
   /** Builder ELF32: functions a/b, one event descriptor at DESC, build id `buildId`. */
-  function testElf(buildId = 'B1'): Uint8Array {
+  function testElf(buildId = 'B1', eType = 2): Uint8Array {
     const strings = ['ar_open, handle, st', 'src/x.c', 'a', buildId];
     const offs: number[] = [];
     const bytes: number[] = [];
@@ -496,6 +496,7 @@ describe('trace decode', () => {
     return buildElf({
       class: 32,
       machine: 40,
+      eType,
       symbols: [
         { name: 'x.c', value: 0, size: 0, type: 'FILE', bind: 'LOCAL' },
         { name: 'a', value: A, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
@@ -590,6 +591,23 @@ describe('trace decode', () => {
     writeFileSync(join(root, 'cap.bin'), capture('B2'));
     expect(run()).toBe(1);
     expect(err.join('\n')).toContain('build id mismatch');
+  });
+
+  it('warns about a PIE ELF, and fails --strict on it', () => {
+    writeFileSync(join(root, 'cap.bin'), capture('B1', false));
+    writeFileSync(join(root, 'fw.elf'), testElf('B1', 3));
+    const warning = 'warning: PIE ELF (ET_DYN): link with -no-pie / fixed addresses';
+    expect(run()).toBe(0);
+    expect(err).toContain(warning);
+    err.length = 0;
+    expect(run({ strict: true })).toBe(1);
+    expect(err).toContain(warning);
+  });
+
+  it('prefixes ELF errors once', () => {
+    writeFileSync(join(root, 'fw.elf'), 'not an elf');
+    expect(run()).toBe(1);
+    expect(err.at(-1)).toBe('error: not an ELF file');
   });
 
   it('requires --elf', () => {

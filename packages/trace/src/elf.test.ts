@@ -35,6 +35,13 @@ describe('parseElf', () => {
     }
   });
 
+  it('reports e_type', () => {
+    const elf = (eType?: number) =>
+      parseElf(buildElf({ class: 32, machine: 40, eType, symbols: [], sections: [] }));
+    expect(elf().type).toBe(2);
+    expect(elf(3).type).toBe(3);
+  });
+
   it('masks the Thumb bit on ARM', () => {
     const elf = parseElf(
       buildElf({

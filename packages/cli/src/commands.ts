@@ -25,7 +25,7 @@ import {
   type Resolver,
   type SymbolInfo,
 } from '@flowbook/resolver';
-import { compiledFiles, decode, functionAnchors } from '@flowbook/trace';
+import { compiledFiles, decode, functionAnchors, parseElf } from '@flowbook/trace';
 import { displayPath, formatDiagnostic, sortDiagnostics, type Io } from './io.js';
 
 export interface Context {
@@ -436,11 +436,18 @@ export function states(
 }
 
 const RECORD_ORDER = ['enter', 'exit', 'event', 'mark', 'drop', 'hostmark'];
+const ET_DYN = 3;
+
+/** An error message with one `error: ` prefix (some library messages carry their own). */
+export function errorLine(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  return `error: ${msg.replace(/^error: /, '')}`;
+}
 
 /**
  * Decodes a fbtrace capture against its ELF into anchored events (JSONL with --out) and prints
  * a summary. Exit 1 on a decode error, or with --strict when anything is unresolved, ambiguous,
- * dropped or corrupt.
+ * dropped or corrupt, or the ELF is position-independent.
  */
 export function traceDecode(
   ctx: Context,
@@ -473,9 +480,12 @@ export function traceDecode(
       files = listSourceFiles(ctx.root);
     }
     const ws = readWorkspace(ctx.root);
+    const elf = readFileSync(opts.elf);
+    const pie = parseElf(elf).type === ET_DYN;
+    if (pie) ctx.io.err('warning: PIE ELF (ET_DYN): link with -no-pie / fixed addresses');
     const { events, summary } = decode({
       capture: readFileSync(capture),
-      elf: readFileSync(opts.elf),
+      elf,
       anchorOf: functionAnchors(ctx.resolver, ctx.root, files),
       instances: ws.config.instances ?? [],
     });
@@ -503,10 +513,11 @@ export function traceDecode(
       if (summary.ambiguous.length) ctx.io.out(`ambiguous: ${summary.ambiguous.join(', ')}`);
     }
     const dirty =
+      pie ||
       summary.unresolved.length + summary.ambiguous.length + summary.drops + summary.corrupt > 0;
     return opts.strict && dirty ? 1 : 0;
   } catch (e) {
-    ctx.io.err(`error: ${e instanceof Error ? e.message : String(e)}`);
+    ctx.io.err(errorLine(e));
     return 1;
   }
 }

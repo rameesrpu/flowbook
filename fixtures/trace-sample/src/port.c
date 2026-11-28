@@ -59,6 +59,11 @@ static const char *port_context_name(uintptr_t h) {
   return name;
 }
 
+/*
+ * A real mutex: it alone serializes records between threads (fbtrace takes
+ * it before its busy flag). The CPU mutex only keeps the schedule, and so the
+ * call counts in expected-summary.json, the same every run.
+ */
 static uint32_t port_lock(void) {
   pthread_mutex_lock(&trace_lock);
   return 0;

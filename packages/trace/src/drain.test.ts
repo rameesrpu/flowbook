@@ -159,7 +159,71 @@ describe('fbtrace-drain', () => {
     const marks = [...fa, ...fb].filter((f) => f.kind === 8);
     expect(marks.filter((m) => m.text === 'sync').length).toBeGreaterThanOrEqual(1);
     expect(marks.filter((m) => m.text === 'half')).toHaveLength(1);
+    // Every file carries the ring's dropped total right after its header and at its end.
+    for (const f of [fa, fb]) {
+      expect(f[0]!.kind).toBe(1);
+      expect(f[1]).toMatchObject({ kind: 8, text: 'dropped 0' });
+      expect(f.at(-1)).toMatchObject({ kind: 8, text: 'dropped 0' });
+    }
   }, 20000);
+
+  it('follows a re-initialised ring', async () => {
+    const ring = join(tmp, 'ring2.bin');
+    const fifo = join(tmp, 'ctl2');
+    const a = join(tmp, 'r.cap');
+    execFileSync('mkfifo', [fifo]);
+
+    let stdout = '';
+    const producer = spawn(producerBin, [ring, '2000', 'reinit']);
+    children.push(producer);
+    producer.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
+    await waitFor(() => hasMagic(ring));
+
+    const drain = spawn(drainBin, [
+      '--mem', ring, '--size', '65536', '--out', a,
+      '--control', fifo, '--sync-ms', '0', '--poll-us', '200',
+    ]); // prettier-ignore
+    children.push(drain);
+    let stderr = '';
+    drain.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
+
+    expect(await exited(producer)).toBe(0);
+    expect(stdout).toContain('1000');
+    // The second generation's records must reach the file; wait for the last one.
+    await waitFor(() => {
+      const ev = parseFrames(readFileSync(a)).filter((f) => f.kind === 4);
+      return ev.length > 0 && ev.at(-1)!.fields.at(-1) === 1999n;
+    });
+    const fd = openSync(fifo, 'w');
+    writeSync(fd, 'stop\n');
+    closeSync(fd);
+    expect(await exited(drain), stderr).toBe(0);
+
+    const frames = parseFrames(readFileSync(a));
+    expect(frames.filter((f) => f.kind === 1)).toHaveLength(2);
+    // dropped totals: after each header, at the end of the first generation, at the end.
+    const kinds = frames.map((f) => (f.kind === 8 ? f.text : f.kind));
+    expect(kinds.filter((k) => k === 'dropped 0')).toHaveLength(4);
+    kinds.forEach((k, i) => {
+      if (k === 1) expect(kinds[i + 1]).toBe('dropped 0');
+    });
+    expect(kinds[kinds.indexOf(1, 1) - 1]).toBe('dropped 0');
+    const events = frames.filter((f) => f.kind === 4);
+    expect(events).toHaveLength(2000);
+    events.forEach((e, i) => expect(e.fields.at(-1)).toBe(BigInt(i)));
+  }, 20000);
+
+  it('rejects an --offset that is not 4-byte aligned', () => {
+    const ring = join(tmp, 'zero2.bin');
+    writeFileSync(ring, Buffer.alloc(8192));
+    const run = spawnSync(
+      drainBin,
+      ['--mem', ring, '--offset', '2', '--size', '4096', '--out', join(tmp, 'o.cap')],
+      { encoding: 'utf8', timeout: 10000 },
+    );
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('--offset must be 4-byte aligned');
+  });
 
   it('rejects a file without a ring', () => {
     const zero = join(tmp, 'zero.bin');

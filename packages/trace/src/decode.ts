@@ -33,6 +33,7 @@ export interface DecodeSummary {
   durationUs: number;
   records: Record<string, number>;
   contexts: { name: string; records: number }[];
+  /** Largest of: drop record counts, a ring dump's dropped field, the drain's dropped totals. */
   drops: number;
   corrupt: number;
   unmatchedExits: number;
@@ -167,6 +168,9 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
   let lastUs = 0;
   let dropSum = 0;
   let unmatchedExits = 0;
+  // Drain hostmarks "dropped <n>" carry the ring's running total (fbtrace-drain).
+  let dropTotal: number | undefined;
+  let dropDelta = 0;
 
   const toUs = (t: bigint): number => {
     const us = clockHz > 0 ? (Number(t - first.t0) * 1e6) / clockHz : 0;
@@ -240,9 +244,17 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
         dropSum += r.count;
         emit({ kind: 'drop', us: toUs(r.t), count: r.count });
         break;
-      case 'hostmark':
+      case 'hostmark': {
+        const m = /^dropped (\d+)$/.exec(r.text);
+        if (m) {
+          const n = Number(m[1]);
+          // A total below the previous one is a re-initialised ring counting from 0 again.
+          if (dropTotal !== undefined) dropDelta += n >= dropTotal ? n - dropTotal : n;
+          dropTotal = n;
+        }
         emit({ kind: 'hostmark', hostNs: r.hostNs.toString(), text: r.text });
         break;
+      }
     }
   }
 
@@ -258,7 +270,7 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
       durationUs: lastUs,
       records,
       contexts: [...contexts].map(([name, n]) => ({ name, records: n })),
-      drops: dropSum + Math.max(0, (parsed.ringDropped ?? 0) - dropSum),
+      drops: Math.max(dropSum, parsed.ringDropped ?? 0, dropDelta),
       corrupt: parsed.corrupt,
       unmatchedExits,
       openAtEnd,

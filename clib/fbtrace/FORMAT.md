@@ -20,20 +20,21 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
 | drop     | 7    | t, count                                                                                              |
 | hostmark | 8    | host_ns, text (string)                                                                                |
 
-`t` is an absolute timestamp in ticks of `clock_hz`. This deviates from the spec's "varint deltas" so that the drain can cut files anywhere without decoding (recorded as a plan ruling). `ctx` is a small id: 0–31 for tasks, `254` for an interrupt (when the port's context hook returns `FBTRACE_ISR`), `255` when the table is full ("other").
+`t` is an absolute timestamp in ticks of `clock_hz`; timestamps must be monotonic 64-bit values (a port with a 32-bit counter extends it, see README). This deviates from the spec's "varint deltas" so that the drain can cut files anywhere without decoding (recorded as a plan ruling). `ctx` is a small id: 0–31 for tasks, `254` for an interrupt (when the port's context hook returns `FBTRACE_ISR`), `255` when the table is full ("other").
 
 **Ring in memory** (native little-endian `uint32_t` fields, 32-byte header, then data):
 
-| Offset | Field   | Meaning                                                     |
-| ------ | ------- | ----------------------------------------------------------- |
-| 0      | magic   | `0x52544246` (bytes `46 42 54 52`, "FBTR")                  |
-| 4      | version | 1                                                           |
-| 8      | size    | data bytes, a power of two                                  |
-| 12     | head    | total bytes written, wraps mod 2³² (producer, release)      |
-| 16     | tail    | total bytes consumed, wraps mod 2³² (reader, release)       |
-| 20     | dropped | total records dropped                                       |
-| 24, 28 | —       | reserved, 0                                                 |
-| 32     | data    | `size` bytes; byte `n` of the stream is at `data[n % size]` |
+| Offset | Field      | Meaning                                                     |
+| ------ | ---------- | ----------------------------------------------------------- |
+| 0      | magic      | `0x52544246` (bytes `46 42 54 52`, "FBTR")                  |
+| 4      | version    | 1                                                           |
+| 8      | size       | data bytes, a power of two, at least 256                    |
+| 12     | head       | total bytes written, wraps mod 2³² (producer, release)      |
+| 16     | tail       | total bytes consumed, wraps mod 2³² (reader, release)       |
+| 20     | dropped    | total records dropped (including skips not yet reported)    |
+| 24     | generation | incremented by every `fbtrace_init` on this memory          |
+| 28     | —          | reserved, 0                                                 |
+| 32     | data       | `size` bytes; byte `n` of the stream is at `data[n % size]` |
 
 ## Field semantics
 
@@ -56,10 +57,12 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
   are written as varints of their native value, so this only tells the reader how wide they are.
 - **clock_hz**: the frequency of the port's `timestamp` clock; `t`, `t0` and `cost_ticks` are in
   these ticks.
-- **cost_ticks**: the mean time, in ticks, to build and COBS-encode one full event frame, measured
-  at `fbtrace_init` over 32 encodings into a scratch buffer. A decoder may subtract it to correct
-  for tracing overhead. It can be 0 when the clock is coarse.
-- **t0**: the timestamp read when the header record was written.
+- **cost_ticks**: the mean time, in ticks, of one full event write — port lock, `timestamp` and
+  `context` hooks, encoding and the copy into the ring — measured at `fbtrace_init` over 32 writes
+  into the data area before `head` is published (no reader sees them). A decoder may subtract it to
+  correct for tracing overhead. It can be 0 when the clock is coarse.
+- **t0**: the timestamp read when the header record was written. Like every `t` it is a monotonic
+  64-bit tick count; a wrapping 32-bit counter must be extended by the port.
 - **build_id**: the target's `fbtrace_build_id` string (defined by the user's build, normally the
   ELF build id in hex or a version string), at most 40 bytes. A decoder checks it against the ELF.
 - **ctx**: the context id (see above). A `ctx` record announces a task id the first time a task
@@ -78,30 +81,44 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
   `func` is `__func__`. A decoder reads them from the ELF.
 - **arg**: an event argument, a `uint32_t`.
 - **count**: the number of records dropped since the previous `drop` record (or since the ring was
-  initialised). The ring's `dropped` field holds the running total. Counts are records, not user
-  events: a lost `ctx` announcement and a record skipped while the library was busy (see below)
-  each count as one.
+  initialised). The ring's `dropped` field holds the running total, updated as each record is lost,
+  so it also counts drops that no later record has reported yet. Counts are records, not user
+  events: a lost `ctx` announcement and a record skipped by the busy flag (see below) each count
+  as one.
 - **host_ns**, **text** (`hostmark`): written by the host-side drain, never by the target:
-  host wall-clock time in nanoseconds since the Unix epoch, and a free-form label.
+  host wall-clock time in nanoseconds since the Unix epoch, and a free-form label. The drain
+  writes `sync` periodically, the harness's `mark` texts, and `dropped <n>` (the ring's `dropped`
+  field, decimal) right after the header at the start of every file, at its end, and around a ring
+  re-initialisation. A decoder reports the larger of the summed `drop` counts and the growth of the
+  `dropped <n>` totals within the file (a total lower than the previous one restarts from 0).
 
 ### Ring protocol
 
-- `fbtrace_init` needs at least `32 + FBTRACE_MAX_FRAME` bytes of 4-byte aligned memory (else it
-  returns -1). It uses the largest power of two that is ≤ `mem_bytes - 32` as `size` (so at least
-  64), zeroes the header, writes `magic` last (release) and then writes the `header` record, which
-  is always the first record in the ring. The header can be re-emitted with `fbtrace_header()`
-  (for example after a reader attaches).
-- The target is the only writer of `head` and `dropped`; the reader is the only writer of `tail`.
-  Free space is `size - (head - tail)` in `uint32_t` arithmetic.
+- `fbtrace_init` needs 4-byte aligned memory of at least `32 + 2 * FBTRACE_MAX_FRAME` bytes, and
+  uses the largest power of two that is ≤ `mem_bytes - 32` as `size`, which must hold two maximum
+  frames (so `size` ≥ 256; else it returns -1). It sets `generation` to the previous value plus one
+  if `magic` was already valid (else 1) while clearing `magic`, resets the other fields, writes
+  `magic` last (release) and then writes the `header` record, which is always the first record in
+  the ring. The header can be re-emitted with `fbtrace_header()` (for example after a reader
+  attaches). It returns -2, leaving the memory untouched and tracing off, when the port's
+  `lock`/`unlock` hooks are instrumented (they would recurse).
+- A reader that keeps its own position watches `generation` (and `head` moving backwards): when it
+  changes, the target restarted the ring, and the reader continues from the ring's `tail` (0 after
+  a restart). While `magic` is not valid an initialisation is in progress and the reader waits.
+  Readers on another core read the header fields and the data with aligned 32-bit loads.
+- The target is the only writer of `head`, `dropped` and `generation`; the reader is the only
+  writer of `tail` (except that `fbtrace_init` resets it). Free space is `size - (head - tail)` in
+  `uint32_t` arithmetic; a `tail` ahead of `head` counts as a full ring.
 - A record is written whole or not at all. When it does not fit, `dropped` is incremented and the
   record is lost. The next record that fits is preceded by a `drop` record with the count of
   records lost in between, and both must fit for either to be written.
-- The library claims a single busy flag (atomic exchange) before it calls any port hook, then
-  takes the port lock. A record made while the flag is held — by a port hook that is itself
-  instrumented, by an ISR that preempts the library without a lock, or by another core — is
-  skipped and counted; the next writer adds the skips to `dropped` and reports them in its `drop`
-  record. Port hooks should not be instrumented; if they are, their own enter/exit calls show up
-  as drops rather than recursing.
+- Every record takes the port lock, then claims a busy flag, writes, clears the flag and only then
+  calls unlock. The lock serializes producers; an interrupt that was pending while masked is taken
+  inside unlock and recorded normally. The busy flag only catches re-entry: a record made while it
+  is held — by an instrumented `timestamp`/`context`/`context_name` hook, by an interrupt above
+  the lock's mask, or by a concurrent producer when there is no lock — is skipped, added to
+  `dropped` at once and reported in the next writer's `drop` record. Port hooks should not be
+  instrumented; if they are, their own enter/exit calls show up as drops rather than recursing.
 - The writer copies the frame bytes (wrapping at the end of `data`) and then publishes them with a
   release store to `head`. The reader loads `head` with acquire, copies `head - tail` bytes and
   publishes the new `tail` with release.

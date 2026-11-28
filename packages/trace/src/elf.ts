@@ -11,6 +11,8 @@ export interface ElfFunction {
 export interface Elf {
   addrBytes: 4 | 8;
   machine: number;
+  /** e_type: 2 = ET_EXEC, 3 = ET_DYN (PIE; recorded addresses will not match). */
+  type: number;
   /** Function containing addr (Thumb bit masked when machine === 40), or undefined. */
   functionAt(addr: number): ElfFunction | undefined;
   /** Bytes at a virtual address from the section containing it, or undefined. */
@@ -75,6 +77,7 @@ export function parseElf(bytes: Uint8Array): Elf {
     toNumber(is64 ? dv.getBigUint64(off, true) : BigInt(dv.getUint32(off, true)));
 
   if (bytes.length < (is64 ? 64 : 52)) throw new Error('error: not an ELF file');
+  const type = dv.getUint16(16, true);
   const machine = dv.getUint16(18, true);
   const shoff = word(is64 ? 40 : 32);
   const shentsize = dv.getUint16(is64 ? 58 : 46, true);
@@ -159,6 +162,7 @@ export function parseElf(bytes: Uint8Array): Elf {
   return {
     addrBytes,
     machine,
+    type,
     functionAt(query) {
       const q = mask ? query - (query % 2) : query;
       let lo = 0;
