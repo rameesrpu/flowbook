@@ -15,7 +15,7 @@ How to use it:
 ## Current state (2026-11-28, session 5)
 
 - P1 (trace library and capture format) built subagent-driven on `design-3-code-intelligence`
-  (not pushed): `clib/fbtrace` (library, `fbtrace-drain`, FORMAT.md, porting README),
+  (merged into `main` and pushed, `d47e1b9`): `clib/fbtrace` (library, `fbtrace-drain`, FORMAT.md, porting README),
   `packages/trace` (ELF reader, capture parser, decode), `flowbook trace decode`,
   `fixtures/trace-sample` with end-to-end tests in CI. Final review on Fable; its fix wave and one
   follow-up round are in. Full CI sequence green.
