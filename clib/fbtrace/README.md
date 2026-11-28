@@ -289,3 +289,45 @@ pnpm flowbook trace decode run.fbt --elf build/firmware.elf --root . \
 `--out` writes the events as JSONL, `--json` prints the summary as JSON, and `--strict` exits 1 when
 anything is unresolved, ambiguous, dropped or corrupt, or the ELF is PIE. Check `drops 0` and the
 `ticks/record` line (the measured cost of one record) in the summary before trusting timings.
+
+## Writing runs for import
+
+`flowbook trace import` reads runs from a capture store: a directory the test harness owns, given
+by `--store <dir>`, the `FLOWBOOK_STORE` environment variable, or a store record in
+`.flowbook/config.jsonl` (`{"kind":"store","path":"../captures"}`, relative to the root or
+absolute). Keep it out of git. The harness writes one directory per run:
+
+```
+<store>/
+  runs/<run-id>/run.json        manifest
+  runs/<run-id>/capture.fbt     the capture (drain file or ring dump)
+  elf/<build id>.elf            the ELF, shared by runs of the same build
+```
+
+```json
+{
+  "format": 1,
+  "run": "20261130T091203Z-requests-50",
+  "test": "requests-50",
+  "verdict": "pass",
+  "started": "2026-11-30T09:12:03Z",
+  "commits": { ".": "1fa97ec…", "third_party/rtos": "9c0d2e1…" },
+  "dirty": false,
+  "capture": "capture.fbt",
+  "elf": "../../elf/trace-sample-3f2a.elf",
+  "files": { "capture.fbt": "sha256:…", "../../elf/trace-sample-3f2a.elf": "sha256:…" }
+}
+```
+
+- `run` equals the directory name (letters, digits, `.`, `_`, `-`); `test` names the test, and
+  the reference flow is `ref.<test>.jsonl`. `verdict` is `pass`, `fail`, `error` or `unknown`.
+- `commits` has one entry per git repo the build used: its top-level path relative to the
+  Flowbook root (`"."` for the root's own repo; each submodule or nested repo its own entry), and
+  the commit the firmware was built from. Reference fingerprints come from these commits.
+- `dirty` is true when any build input had local changes (`git status --porcelain` over the
+  build inputs only).
+- Paths are relative to the run directory. `files` maps each to its `sha256:`; import refuses a
+  mismatch. Optional `report` and `network` paths are stored as given. Unknown fields are errors.
+
+[`fixtures/trace-sample/run-test.sh`](../../fixtures/trace-sample/run-test.sh) is a complete
+harness in POSIX sh.
