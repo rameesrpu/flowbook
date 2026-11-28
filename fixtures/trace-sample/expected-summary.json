@@ -1,0 +1,19 @@
+{
+  "calls": {
+    "app_kind": 50,
+    "app_on_done": 50,
+    "app_task": 1,
+    "mbox_fetch": 51,
+    "mbox_init": 1,
+    "mbox_post": 50,
+    "sm_reset": 1,
+    "sm_set": 150,
+    "sm_step": 150,
+    "stack_handle": 50,
+    "stack_init": 1,
+    "stack_post": 50,
+    "stack_register": 1,
+    "stack_task": 1,
+    "system_start": 1
+  }
+}

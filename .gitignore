@@ -6,3 +6,5 @@ out/
 .vscode-test/
 coverage/
 examples/*/src/
+fixtures/trace-sample/build/
+fixtures/trace-sample/compile_commands.json

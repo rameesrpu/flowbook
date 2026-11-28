@@ -23,6 +23,8 @@ jobs:
       - run: pnpm test
       - name: Fixture flows are valid and fresh
         run: pnpm flowbook check --strict --root fixtures/cpp-sample
+      - name: Trace fixture config is valid
+        run: pnpm flowbook check --strict --root fixtures/trace-sample
       - run: pnpm --filter flowbook package
       - uses: actions/upload-artifact@v4
         with:
