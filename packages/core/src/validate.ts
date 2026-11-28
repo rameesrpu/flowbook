@@ -1,4 +1,5 @@
 import { anchorKey } from './anchor.js';
+import { REFERENCE_TAG } from './schema.js';
 import type { Diagnostic, Flow } from './parse.js';
 
 /** Checks references and ordering inside a single flow. */
@@ -15,6 +16,14 @@ export function validateFlow(flow: Flow): Diagnostic[] {
     if (prev !== undefined)
       err(r.line, r.id, `duplicate id "${r.id}" (first used on line ${prev})`);
     else seen.set(r.id, r.line);
+  }
+
+  if (flow.reference && !(flow.meta.tags ?? []).includes(REFERENCE_TAG)) {
+    err(
+      flow.reference.line,
+      undefined,
+      `a reference record needs the flow to be tagged "${REFERENCE_TAG}"`,
+    );
   }
 
   const nodeIds = new Set(flow.nodes.map((n) => n.id));

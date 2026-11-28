@@ -210,7 +210,7 @@ describe('project', () => {
 describe('jsonSchemas', () => {
   it('emits a schema for flow lines', () => {
     const s = jsonSchemas() as { $defs: { flowLine: { oneOf?: unknown[]; anyOf?: unknown[] } } };
-    expect((s.$defs.flowLine.oneOf ?? s.$defs.flowLine.anyOf)!.length).toBe(4);
+    expect((s.$defs.flowLine.oneOf ?? s.$defs.flowLine.anyOf)!.length).toBe(5);
   });
 });
 
@@ -231,5 +231,61 @@ describe('config instance record', () => {
     const d: Diagnostic[] = [];
     parseConfig('{"kind":"instance","event":"e","arg":"a","x":1}', 'c', d);
     expect(d).toHaveLength(1);
+  });
+});
+
+describe('reference and store records', () => {
+  const ref = {
+    kind: 'reference',
+    test: 'boot',
+    run: 'run-1',
+    commits: { '.': 'abc1234' },
+    started: '2026-11-28T10:00:00Z',
+    build: 'b1',
+    events: 10,
+    drops: 0,
+    unresolved: 0,
+    maxSteps: 100,
+  };
+  const head = { kind: 'flow', id: 'ref-boot', title: 'Boot', tags: ['reference'] };
+
+  it('parses a reference record into flow.reference', () => {
+    const d: Diagnostic[] = [];
+    const f = parseFlow(jsonl(head, ref), 'f.jsonl', d);
+    expect(d).toEqual([]);
+    expect(f!.reference!.run).toBe('run-1');
+    expect(validateFlow(f!)).toEqual([]);
+  });
+  it('rejects unknown fields on reference', () => {
+    const d: Diagnostic[] = [];
+    parseFlow(jsonl(head, { ...ref, extra: 1 }), 'f.jsonl', d);
+    expect(d.some((x) => x.severity === 'error')).toBe(true);
+  });
+  it('errors on a second reference record', () => {
+    const d: Diagnostic[] = [];
+    parseFlow(jsonl(head, ref, ref), 'f.jsonl', d);
+    expect(d.map((x) => x.message)).toContain('only one reference record is allowed per file');
+  });
+  it('errors on a reference in a flow not tagged reference', () => {
+    const f = parseFlow(jsonl({ ...head, tags: [] }, ref), 'f.jsonl')!;
+    expect(validateFlow(f).map((x) => x.message)).toContain(
+      'a reference record needs the flow to be tagged "reference"',
+    );
+  });
+  it('parses a store record into config.store', () => {
+    const d: Diagnostic[] = [];
+    const c = parseConfig(
+      jsonl({ kind: 'config', version: 1 }, { kind: 'store', path: 's' }),
+      'c',
+      d,
+    );
+    expect(d).toEqual([]);
+    expect(c.store!.path).toBe('s');
+  });
+  it('errors on a second store record', () => {
+    const d: Diagnostic[] = [];
+    const s = { kind: 'store', path: 's' };
+    parseConfig(jsonl(s, s), 'c', d);
+    expect(d.map((x) => x.message)).toContain('only one store record is allowed');
   });
 });

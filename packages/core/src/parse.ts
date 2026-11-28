@@ -4,6 +4,8 @@ import {
   ConfigFileRecord,
   type InstanceRecord,
   FlowFileRecord,
+  type ReferenceRecord,
+  type StoreRecord,
   type BlockRecord,
   type FlowRecord,
   type GroupRecord,
@@ -31,11 +33,13 @@ export interface Flow {
   nodes: Located<NodeRecord>[];
   steps: Located<StepRecord>[];
   blocks: Located<BlockRecord>[];
+  reference?: Located<ReferenceRecord>;
 }
 
 export interface Config {
   groups: Located<GroupRecord>[];
   instances: Located<InstanceRecord>[];
+  store?: Located<StoreRecord>;
 }
 
 export function parseLines<S extends z.ZodType>(
@@ -103,9 +107,19 @@ export function parseFlow(
       message: 'only one flow record is allowed per file',
     });
   }
+  const refs = records.filter((r) => r.kind === 'reference');
+  for (const extra of refs.slice(1)) {
+    diagnostics.push({
+      severity: 'error',
+      file,
+      line: extra.line,
+      message: 'only one reference record is allowed per file',
+    });
+  }
   return {
     file,
     meta: metas[0]!,
+    reference: refs[0],
     nodes: records.filter((r) => r.kind === 'node'),
     steps: records.filter((r) => r.kind === 'step'),
     blocks: records.filter((r) => r.kind === 'block'),
@@ -114,7 +128,17 @@ export function parseFlow(
 
 export function parseConfig(text: string, file: string, diagnostics: Diagnostic[] = []): Config {
   const records = parseLines(text, file, ConfigFileRecord, diagnostics);
+  const stores = records.filter((r) => r.kind === 'store');
+  for (const extra of stores.slice(1)) {
+    diagnostics.push({
+      severity: 'error',
+      file,
+      line: extra.line,
+      message: 'only one store record is allowed',
+    });
+  }
   return {
+    store: stores[0],
     groups: records.filter((r) => r.kind === 'group'),
     instances: records.filter((r) => r.kind === 'instance'),
   };

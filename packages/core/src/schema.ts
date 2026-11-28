@@ -85,11 +85,38 @@ export const BlockRecord = z
   })
   .strict();
 
+/** Tag a flow must carry to hold a `reference` record. */
+export const REFERENCE_TAG = 'reference';
+
+export const ReferenceRecord = z
+  .object({
+    kind: z.literal('reference'),
+    test: z.string().min(1).describe('Name of the test the trace run belongs to'),
+    run: Id.describe('Id of the trace run this flow was promoted from'),
+    commits: z
+      .record(z.string(), z.string().regex(/^[0-9a-f]{7,64}$/, 'use a hex commit SHA (7-64 chars)'))
+      .refine((c) => Object.keys(c).length >= 1, 'at least one commit is required')
+      .describe('Commit SHA per git repo (repo path -> SHA) the run was captured at'),
+    started: z.string().describe('When the run started (ISO 8601)'),
+    build: z.string().describe('Build identifier of the traced binary'),
+    events: z.number().int().min(0),
+    drops: z.number().int().min(0),
+    unresolved: z.number().int().min(0),
+    maxSteps: z.number().int().positive(),
+    forced: z
+      .array(z.enum(['verdict', 'drops', 'corrupt', 'dirty', 'commit']))
+      .min(1)
+      .optional()
+      .describe('Promotion checks that were overridden with --force'),
+  })
+  .strict();
+
 export const FlowFileRecord = z.discriminatedUnion('kind', [
   FlowRecord,
   NodeRecord,
   StepRecord,
   BlockRecord,
+  ReferenceRecord,
 ]);
 
 export const ConfigRecord = z.object({ kind: z.literal('config'), version: z.literal(1) }).strict();
@@ -113,8 +140,16 @@ export const InstanceRecord = z
   })
   .strict();
 
+export const StoreRecord = z
+  .object({
+    kind: z.literal('store'),
+    path: z.string().min(1).describe('Trace store directory, relative to the root'),
+  })
+  .strict();
+
 export const ConfigFileRecord = z.discriminatedUnion('kind', [
   ConfigRecord,
+  StoreRecord,
   GroupRecord,
   InstanceRecord,
 ]);
@@ -125,6 +160,8 @@ export type NodeRecord = z.infer<typeof NodeRecord>;
 export type StepType = z.infer<typeof StepType>;
 export type StepRecord = z.infer<typeof StepRecord>;
 export type BlockRecord = z.infer<typeof BlockRecord>;
+export type ReferenceRecord = z.infer<typeof ReferenceRecord>;
+export type StoreRecord = z.infer<typeof StoreRecord>;
 export type FlowFileRecord = z.infer<typeof FlowFileRecord>;
 export type GroupRecord = z.infer<typeof GroupRecord>;
 export type InstanceRecord = z.infer<typeof InstanceRecord>;
