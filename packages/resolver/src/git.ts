@@ -33,3 +33,22 @@ export function fileAtCommit(root: string, sha: string, path: string): string | 
   // `./` resolves against the working directory, so this works below the repository top level.
   return git(dirname(full), ['show', `${sha}:./${basename(full)}`]);
 }
+
+/**
+ * Full SHA of the commit `rev` names in the repository containing `dir` (a short SHA expands),
+ * or undefined when it names no commit there.
+ */
+export function resolveCommit(dir: string, rev: string): string | undefined {
+  if (rev.startsWith('-')) return undefined;
+  return git(dir, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`])?.trim() || undefined;
+}
+
+/** Top-level directory of the git repository containing `dir`, or undefined outside git. */
+export function repoTop(dir: string): string | undefined {
+  return git(dir, ['rev-parse', '--show-toplevel'])?.trim() || undefined;
+}
+
+/** Top-level directory of the git repository containing a root-relative file. */
+export function repoTopFor(root: string, path: string): string | undefined {
+  return repoTop(dirname(join(root, path)));
+}

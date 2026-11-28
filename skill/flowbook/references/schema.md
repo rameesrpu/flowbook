@@ -60,6 +60,25 @@ Symbols in anonymous namespaces have no namespace prefix. `static` functions are
 | `label` | string                   | `"for each fd"`, `"auth result"`, `"worker threads"` |
 | `steps` | step id[]                | blocks nest or are disjoint, never partially overlap |
 
+## `reference` — optional, in flows tagged `reference`
+
+Written by `flowbook trace promote`; do not edit reference flows by hand. The flow must carry the
+tag `reference`; at most one `reference` record per file.
+
+| Field        | Type          | Notes                                                                         |
+| ------------ | ------------- | ----------------------------------------------------------------------------- |
+| `kind`       | `"reference"` |                                                                               |
+| `test`       | string        | test the trace run belongs to                                                 |
+| `run`        | id            | trace run it was promoted from                                                |
+| `commits`    | object        | git repo path -> commit SHA (hex, 7-64 chars), at least one entry             |
+| `started`    | string        | when the run started (ISO 8601)                                               |
+| `build`      | string        | build identifier of the traced binary                                         |
+| `events`     | int >= 0      | events in the run                                                             |
+| `drops`      | int >= 0      | dropped events                                                                |
+| `unresolved` | int >= 0      | functions that could not be resolved to a source symbol                       |
+| `maxSteps`   | int > 0       | step limit used when building the flow                                        |
+| `forced`     | string[]      | optional; overridden checks: `verdict`, `drops`, `corrupt`, `dirty`, `commit` |
+
 ## `.flowbook/config.jsonl`
 
 ```json
@@ -74,6 +93,10 @@ matching group wins. Unmatched files are grouped by their first directory below 
 `instance` (`event`: the `FB_EVENT` name, `arg`: the argument expression as written in the call)
 names which argument of an `FB_EVENT` carries the instance id (a connection, session or channel);
 `flowbook trace decode` adds `instance` to those events.
+
+`store` (`path`) names the trace store directory; at most one. The path is resolved in this order:
+`--store`, then `FLOWBOOK_STORE`, then the config `store` record; a relative path is relative to
+the root.
 
 ## `.flowbook/connections.jsonl`
 

@@ -1,10 +1,27 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Resolver } from '@flowbook/resolver';
 import { buildElf } from '../../trace/src/testing/elf-builder.js';
-import { encCtx, encEnter, encEvent, encExit, encHeader } from '../../trace/src/testing/encode.js';
+import {
+  encCtx,
+  encDrop,
+  encEnter,
+  encEvent,
+  encExit,
+  encHeader,
+} from '../../trace/src/testing/encode.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   check,
@@ -16,6 +33,8 @@ import {
   traceDecode,
   type Context,
 } from './commands.js';
+import { displayPath } from './io.js';
+import { traceImport, tracePromote, traceRuns, traceShow } from './trace-commands.js';
 
 const fixture = fileURLToPath(new URL('../../../fixtures/cpp-sample', import.meta.url));
 
@@ -613,5 +632,456 @@ describe('trace decode', () => {
   it('requires --elf', () => {
     expect(traceDecode(ctx, join(root, 'cap.bin'), {})).toBe(1);
     expect(err).toContain('error: --elf is required');
+  });
+});
+
+describe('trace store commands', () => {
+  const APP = 0x1000;
+  const WORK = 0x1100;
+  const HELPER = 0x1200;
+  const DESC = 0x3000;
+  const STR = 0x4000;
+  const SRC = [
+    'void helper(void) {}',
+    'void work(int i) { helper(); }',
+    'void app_task(void) { for (int i = 0; i < 3; i++) work(i); }',
+    '',
+  ].join('\n');
+
+  let store: string;
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  const sha256 = (b: Uint8Array) => 'sha256:' + createHash('sha256').update(b).digest('hex');
+
+  function elf(): Uint8Array {
+    const strings = ['req_post, id', 'src/app.c', 'app_task', 'B1'];
+    const offs: number[] = [];
+    const bytes: number[] = [];
+    for (const s of strings) {
+      offs.push(STR + bytes.length);
+      bytes.push(...new TextEncoder().encode(s), 0);
+    }
+    const desc = new Uint8Array(0x20);
+    const dv = new DataView(desc.buffer);
+    dv.setUint32(0, offs[0]!, true);
+    dv.setUint32(4, offs[1]!, true);
+    dv.setUint32(8, offs[2]!, true);
+    return buildElf({
+      class: 32,
+      machine: 40,
+      symbols: [
+        { name: 'app.c', value: 0, size: 0, type: 'FILE', bind: 'LOCAL' },
+        { name: 'app_task', value: APP, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
+        { name: 'work', value: WORK, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
+        { name: 'helper', value: HELPER, size: 0x100, type: 'FUNC', bind: 'GLOBAL' },
+        { name: 'fbtrace_build_id', value: offs[3]!, size: 3, type: 'OBJECT', bind: 'GLOBAL' },
+      ],
+      sections: [
+        { name: '.text', addr: APP, data: new Uint8Array(0x300), exec: true },
+        { name: '.rodata', addr: DESC, data: desc },
+        { name: '.strs', addr: STR, data: Uint8Array.from(bytes) },
+      ],
+    });
+  }
+
+  /** app_task → (work → helper) ×3, one req_post event; `drops` adds a drop record. */
+  function capture(drops = 0): Uint8Array {
+    const recs: number[][] = [encHeader(1, 4, 1_000_000, 12, 1000n, 'B1'), encCtx(0, 1n, 'main')];
+    let t = 1100n;
+    recs.push(encEnter(0, t++, APP), encEvent(0, t++, DESC, [7]));
+    for (let i = 0; i < 3; i++) {
+      recs.push(encEnter(0, t++, WORK), encEnter(0, t++, HELPER));
+      recs.push(encExit(0, t++, HELPER), encExit(0, t++, WORK));
+    }
+    if (drops) recs.push(encDrop(t++, drops));
+    recs.push(encExit(0, t++, APP));
+    return Uint8Array.from(recs.flat());
+  }
+
+  interface RunOpts {
+    test?: string;
+    verdict?: string;
+    started?: string;
+    dirty?: boolean;
+    commits?: Record<string, string>;
+    drops?: number;
+  }
+  function writeRun(run: string, o: RunOpts = {}): string {
+    const dir = join(store, 'runs', run);
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(store, 'elf'), { recursive: true });
+    const cap = capture(o.drops);
+    const fw = elf();
+    writeFileSync(join(dir, 'capture.fbt'), cap);
+    writeFileSync(join(store, 'elf', 'fw.elf'), fw);
+    const manifest = {
+      format: 1,
+      run,
+      test: o.test ?? 'basic',
+      verdict: o.verdict ?? 'pass',
+      started: o.started ?? '2026-11-28T10:00:00Z',
+      commits: o.commits ?? { '.': git('rev-parse', 'HEAD') },
+      dirty: o.dirty ?? false,
+      capture: 'capture.fbt',
+      elf: '../../elf/fw.elf',
+      files: { 'capture.fbt': sha256(cap), '../../elf/fw.elf': sha256(fw) },
+    };
+    writeFileSync(join(dir, 'run.json'), JSON.stringify(manifest, null, 2) + '\n');
+    return dir;
+  }
+
+  const refPath = (slug: string) => join(root, '.flowbook', 'flows', `ref.${slug}.jsonl`);
+  const records = (slug: string) =>
+    readFileSync(refPath(slug), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+  const reset = () => {
+    out.length = 0;
+    err.length = 0;
+  };
+
+  beforeEach(() => {
+    delete process.env.FLOWBOOK_STORE;
+    rmSync(root, { recursive: true, force: true });
+    root = mkdtempSync(join(tmpdir(), 'flowbook-trace-'));
+    store = mkdtempSync(join(tmpdir(), 'flowbook-store-'));
+    ctx = { ...ctx, root };
+    mkdirSync(join(root, 'src'), { recursive: true });
+    mkdirSync(join(root, '.flowbook', 'flows'), { recursive: true });
+    writeFileSync(join(root, 'src/app.c'), SRC);
+    writeFileSync(
+      join(root, 'compile_commands.json'),
+      JSON.stringify([{ directory: root, file: 'src/app.c', command: 'cc -c src/app.c' }]),
+    );
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-q', '-m', 'init');
+  });
+  afterEach(() => rmSync(store, { recursive: true, force: true }));
+
+  it('requires a store', () => {
+    expect(traceRuns(ctx, {})).toBe(1);
+    expect(err).toEqual([
+      'error: no capture store (use --store, FLOWBOOK_STORE or a store record)',
+    ]);
+  });
+
+  it('imports runs, skips unchanged ones and reports a tampered capture', () => {
+    writeRun('r1');
+    writeRun('r2', { test: 'other' });
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    expect(out).toEqual([
+      'r1  basic  pass  15 events  0 drops',
+      'r2  other  pass  15 events  0 drops',
+    ]);
+    reset();
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    expect(out).toEqual([
+      'r1  basic  pass  15 events  0 drops  (unchanged)',
+      'r2  other  pass  15 events  0 drops  (unchanged)',
+    ]);
+    reset();
+    const r3 = writeRun('r3');
+    writeFileSync(join(r3, 'capture.fbt'), capture(1));
+    writeRun('r4');
+    expect(traceImport(ctx, [], { store })).toBe(1);
+    expect(err).toEqual([expect.stringMatching(/^error: .*r3: capture\.fbt: hash mismatch$/)]);
+    expect(out).toContain('r4  basic  pass  15 events  0 drops');
+  });
+
+  it('lists runs and marks the one a reference names', () => {
+    writeRun('r1', { started: '2026-11-28T10:00:00Z' });
+    writeRun('r2', { started: '2026-11-28T11:00:00Z' });
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    reset();
+    expect(traceRuns(ctx, { store })).toBe(0);
+    expect(out).toEqual([
+      '* r1  basic  pass  2026-11-28T10:00:00Z  15 events  0 drops',
+      '  r2  basic  pass  2026-11-28T11:00:00Z  15 events  0 drops',
+    ]);
+    reset();
+    expect(traceRuns(ctx, { store, json: true })).toBe(0);
+    const rows = JSON.parse(out.join('\n')) as { run: string; reference: boolean }[];
+    expect(rows.map((r) => [r.run, r.reference])).toEqual([
+      ['r1', true],
+      ['r2', false],
+    ]);
+  });
+
+  it('shows a run with repeats folded, importing it first', () => {
+    writeRun('r1');
+    expect(traceShow(ctx, 'r1', { store })).toBe(0);
+    expect(out).toEqual([
+      'task main',
+      '  app_task',
+      '    req_post id=7',
+      '    ×3',
+      '      work',
+      '        helper',
+    ]);
+    reset();
+    expect(traceShow(ctx, 'r1', { store, depth: 1 })).toBe(0);
+    expect(out).toEqual(['task main', '  app_task (+6 calls below)', '    req_post id=7']);
+    reset();
+    expect(traceShow(ctx, 'nope', { store })).toBe(1);
+    expect(err[0]).toMatch(/^error: .*nope/);
+  });
+
+  it('promotes a run into a reference flow that check keeps fresh, then stale', () => {
+    writeRun('r1');
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    expect(out).toEqual([
+      `${displayPath(root, '.flowbook/flows/ref.basic.jsonl')}: 4 steps, 4 nodes, 1 tasks`,
+    ]);
+    const recs = records('basic');
+    expect(recs[1]).toMatchObject({
+      kind: 'reference',
+      test: 'basic',
+      run: 'r1',
+      build: 'B1',
+      events: 15,
+      drops: 0,
+      unresolved: 0,
+      maxSteps: 300,
+    });
+    expect(recs[1]!.forced).toBeUndefined();
+    const head = git('rev-parse', 'HEAD');
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work).toMatchObject({ anchor: { file: 'src/app.c', symbol: 'work' }, verified: head });
+    expect(work.fp).toEqual(expect.any(String));
+    reset();
+    expect(check(ctx, { strict: true })).toBe(0);
+    expect(out.at(-1)).toBe('1 flows, 4 nodes: 0 errors, 0 warnings (0 stale, 0 unstamped)');
+    edit('src/app.c', 'helper(); }', 'helper(); helper(); }');
+    reset();
+    expect(check(ctx, { strict: true })).toBe(1);
+    expect(out.some((l) => l.includes('error: stale: src/app.c#work'))).toBe(true);
+  });
+
+  it("takes fingerprints from the run's commit", () => {
+    writeRun('r1');
+    edit('src/app.c', 'helper(); }', 'helper(); helper(); }');
+    git('commit', '-q', '-am', 'change work');
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    reset();
+    expect(check(ctx, { strict: true })).toBe(1);
+    expect(out.filter((l) => l.includes('stale:'))).toEqual([
+      expect.stringContaining('src/app.c#work'),
+    ]);
+  });
+
+  it('refuses bad runs unless forced, and records what was forced', () => {
+    writeRun('r1', {
+      verdict: 'fail',
+      drops: 2,
+      dirty: true,
+      commits: { '.': 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' },
+    });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(1);
+    expect(err.at(-1)).toMatch(
+      /^error: refusing to promote r1: verdict .*, drops .*, dirty.*, commit.* \(use --force\)$/,
+    );
+    expect(existsSync(refPath('basic'))).toBe(false);
+    reset();
+    expect(tracePromote(ctx, 'r1', { store, force: true })).toBe(0);
+    const recs = records('basic');
+    expect(recs[1]!.forced).toEqual(['verdict', 'drops', 'dirty', 'commit']);
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.fp).toEqual(expect.any(String));
+    expect(work.verified).toBeUndefined();
+  });
+
+  it('refuses a run whose repo has no commit entry', () => {
+    writeRun('r1', { commits: { 'third_party/x': git('rev-parse', 'HEAD') } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(1);
+    expect(err.at(-1)).toMatch(/^error: refusing to promote r1: commit.* \(use --force\)$/);
+  });
+
+  it('refuses a test whose slug collides with another test', () => {
+    writeRun('r1', { test: 'a b' });
+    writeRun('r2', { test: 'a/b' });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    reset();
+    expect(tracePromote(ctx, 'r2', { store })).toBe(1);
+    expect(err.at(-1)).toMatch(/^error: .*ref\.a-b\.jsonl.*"a b"/);
+  });
+
+  it('warns about missing evidence only when the store exists', () => {
+    writeRun('r1');
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    reset();
+    expect(check(ctx, { strict: true })).toBe(0);
+    expect(out.some((l) => l.includes('evidence'))).toBe(false);
+    reset();
+    expect(check(ctx, { strict: true, store: join(store, 'missing') })).toBe(0);
+    expect(out.some((l) => l.includes('evidence'))).toBe(false);
+    rmSync(join(store, 'runs', 'r1'), { recursive: true });
+    reset();
+    writeFileSync(
+      join(root, '.flowbook', 'config.jsonl'),
+      JSON.stringify({ kind: 'store', path: relative(root, store) }) + '\n',
+    );
+    expect(check(ctx, { strict: true })).toBe(0);
+    expect(out).toContain(
+      `${displayPath(root, '.flowbook/flows/ref.basic.jsonl')}:2: warning: evidence unavailable: run r1 is not in the capture store`,
+    );
+  });
+
+  it('rejects a manifest whose commit is not a hex SHA at import', () => {
+    writeRun('r1', { commits: { '.': 'HEAD' } });
+    expect(traceImport(ctx, [], { store })).toBe(1);
+    expect(err).toEqual([
+      expect.stringMatching(/^error: .*r1: .*run\.json: commits\.\.: use a hex commit SHA/),
+    ]);
+  });
+
+  it('expands a short commit to the full SHA in verified', () => {
+    const head = git('rev-parse', 'HEAD');
+    writeRun('r1', { commits: { '.': head.slice(0, 8) } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const recs = records('basic');
+    expect(recs[1]!.commits).toEqual({ '.': head.slice(0, 8) });
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(head);
+    reset();
+    expect(check(ctx, { strict: true })).toBe(0);
+  });
+
+  it('refuses a commit that does not resolve in its repo', () => {
+    writeRun('r1', { commits: { '.': '0123456789abcdef' } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(1);
+    expect(err.at(-1)).toMatch(
+      /^error: refusing to promote r1: commit .*0123456.* \(use --force\)$/,
+    );
+  });
+
+  it('skips an unchanged run without reading its capture', () => {
+    const dir = writeRun('r1');
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    rmSync(join(dir, 'capture.fbt'));
+    reset();
+    expect(traceImport(ctx, [], { store })).toBe(0);
+    expect(out).toEqual(['r1  basic  pass  15 events  0 drops  (unchanged)']);
+    expect(err).toEqual([]);
+    // A changed manifest is verified again.
+    const manifest = JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')) as object;
+    writeFileSync(join(dir, 'run.json'), JSON.stringify({ ...manifest, test: 'renamed' }));
+    reset();
+    expect(traceImport(ctx, [], { store })).toBe(1);
+    expect(err).toEqual([expect.stringMatching(/r1: capture\.fbt: cannot read$/)]);
+  });
+
+  it('errors on a store directory that does not exist', () => {
+    const missing = join(store, 'nope');
+    expect(traceImport(ctx, [], { store: missing })).toBe(1);
+    expect(err).toEqual([`error: capture store not found: ${missing}`]);
+  });
+
+  it('import --promote fails when a promotion is refused', () => {
+    writeRun('r1', { dirty: true });
+    writeRun('r2', { test: 'other' });
+    expect(traceImport(ctx, [], { store, promote: true })).toBe(1);
+    expect(err.at(-1)).toMatch(/^error: refusing to promote r1: dirty build \(use --force\)$/);
+    expect(existsSync(refPath('basic'))).toBe(false);
+    expect(existsSync(refPath('other'))).toBe(true);
+  });
+
+  it('import --promote reports a slug collision', () => {
+    writeRun('r1', { test: 'a b' });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const before = readFileSync(refPath('a-b'), 'utf8');
+    writeRun('r2', { test: 'a/b' });
+    reset();
+    expect(traceImport(ctx, [], { store, promote: true })).toBe(1);
+    expect(err).toEqual([
+      `error: ${displayPath(root, '.flowbook/flows/ref.a-b.jsonl')} holds the reference of test "a b"; test "a/b" maps to the same file`,
+    ]);
+    expect(readFileSync(refPath('a-b'), 'utf8')).toBe(before);
+  });
+
+  it('maps a root below its repo top to the "." commit', () => {
+    // The Flowbook root is a subdirectory of the git repo: "." still means the repo of root.
+    const top = root;
+    const sub = join(top, 'fw');
+    mkdirSync(join(sub, 'src'), { recursive: true });
+    mkdirSync(join(sub, '.flowbook', 'flows'), { recursive: true });
+    writeFileSync(join(sub, 'src/app.c'), SRC);
+    writeFileSync(
+      join(sub, 'compile_commands.json'),
+      JSON.stringify([{ directory: sub, file: 'src/app.c', command: 'cc -c src/app.c' }]),
+    );
+    git('add', '.');
+    git('commit', '-q', '-m', 'fw');
+    const head = git('rev-parse', 'HEAD');
+    writeRun('r1', { commits: { '.': head } });
+    edit('fw/src/app.c', 'helper(); }', 'helper(); helper(); }');
+    const subCtx = { ...ctx, root: sub };
+    expect(tracePromote(subCtx, 'r1', { store })).toBe(0);
+    const recs = readFileSync(join(sub, '.flowbook/flows/ref.basic.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const work = recs.find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(head);
+    reset();
+    // Fingerprint from the commit, not the edited working tree: work is stale, helper is not.
+    expect(check(subCtx, { strict: true })).toBe(1);
+    expect(out.filter((l) => l.includes('stale:'))).toEqual([
+      expect.stringContaining('src/app.c#work'),
+    ]);
+  });
+
+  it('takes fingerprints of a nested repo from its own commit', () => {
+    // src/ becomes its own repository (ignored by the outer one) with its own commits entry.
+    const inner = join(root, 'src');
+    const gitIn = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+        cwd: inner,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    git('rm', '-q', '--cached', 'src/app.c');
+    writeFileSync(join(root, '.gitignore'), 'src/\n');
+    git('add', '.gitignore');
+    git('commit', '-q', '-m', 'nest src');
+    gitIn('init', '-q');
+    gitIn('add', '.');
+    gitIn('commit', '-q', '-m', 'inner v1');
+    const innerV1 = gitIn('rev-parse', 'HEAD');
+    edit('src/app.c', 'helper(); }', 'helper(); helper(); }');
+    gitIn('commit', '-q', '-am', 'inner v2');
+    writeRun('r1', { commits: { '.': git('rev-parse', 'HEAD'), src: innerV1.slice(0, 10) } });
+    expect(tracePromote(ctx, 'r1', { store })).toBe(0);
+    const work = records('basic').find((r) => r.kind === 'node' && r.id === 'work')!;
+    expect(work.verified).toBe(innerV1);
+    reset();
+    // The working tree is inner v2, so only work differs from the fingerprint taken at v1.
+    expect(check(ctx, { strict: true })).toBe(1);
+    expect(out.filter((l) => l.includes('stale:'))).toEqual([
+      expect.stringContaining('src/app.c#work'),
+    ]);
+  });
+
+  it('import --promote fills only missing references; promote is reproducible', () => {
+    writeRun('r1', { test: 'basic', started: '2026-11-28T10:00:00Z' });
+    writeRun('r2', { test: 'basic', started: '2026-11-28T12:00:00Z' });
+    writeRun('r3', { test: 'basic', started: '2026-11-28T13:00:00Z', verdict: 'fail' });
+    writeRun('r4', { test: 'other' });
+    expect(tracePromote(ctx, 'r4', { store })).toBe(0);
+    const otherBefore = readFileSync(refPath('other'), 'utf8');
+    reset();
+    expect(traceImport(ctx, [], { store, promote: true })).toBe(0);
+    expect(records('basic')[1]).toMatchObject({ run: 'r2' });
+    expect(readFileSync(refPath('other'), 'utf8')).toBe(otherBefore);
+    const first = readFileSync(refPath('basic'), 'utf8');
+    expect(first.endsWith('}\n')).toBe(true);
+    expect(tracePromote(ctx, 'r2', { store })).toBe(0);
+    expect(readFileSync(refPath('basic'), 'utf8')).toBe(first);
   });
 });

@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@flowbook/core": "workspace:*",
-    "@flowbook/resolver": "workspace:*"
+    "@flowbook/resolver": "workspace:*",
+    "zod": "^4.6.7"
   }
 }

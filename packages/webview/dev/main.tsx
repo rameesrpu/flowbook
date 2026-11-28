@@ -1,7 +1,7 @@
 /**
  * Standalone harness: renders the webview against the fixture workspace with a fake host.
  * URL params: ?flow=<id>&view=flow|sequence&level=modules|folders|files|all&select=<nodeId>
- *             &theme=light|dark&diag=1&root=fixture|lua (lua needs examples/lua/fetch.sh)
+ *             &theme=light|dark&diag=1&root=fixture|lua|trace (lua needs examples/lua/fetch.sh)
  */
 import { createRoot } from 'react-dom/client';
 import {
@@ -23,18 +23,25 @@ const params = new URLSearchParams(location.search);
 const ROOTS = {
   fixture: 'fixtures/cpp-sample/',
   lua: 'examples/lua/',
+  trace: 'fixtures/trace-sample/',
 };
-const rootDir = ROOTS[params.get('root') === 'lua' ? 'lua' : 'fixture'];
+const rootParam = params.get('root');
+const rootDir = ROOTS[rootParam === 'lua' || rootParam === 'trace' ? rootParam : 'fixture'];
 
 const flowbookFiles = import.meta.glob(
   [
     '../../../fixtures/cpp-sample/.flowbook/**/*.jsonl',
     '../../../examples/lua/.flowbook/**/*.jsonl',
+    '../../../fixtures/trace-sample/.flowbook/**/*.jsonl',
   ],
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>;
 const sourceFiles = import.meta.glob(
-  ['../../../fixtures/cpp-sample/src/**/*.{c,cpp,h,hpp}', '../../../examples/lua/src/**/*.{c,h}'],
+  [
+    '../../../fixtures/cpp-sample/src/**/*.{c,cpp,h,hpp}',
+    '../../../examples/lua/src/**/*.{c,h}',
+    '../../../fixtures/trace-sample/src/**/*.{c,h}',
+  ],
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>;
 

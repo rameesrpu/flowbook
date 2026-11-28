@@ -46,7 +46,9 @@ for f in $inst; do
    \"command\": \"$cc $cflags -finstrument-functions -c $f -o $o\"}"
   sep=","
 done
-printf '%s\n]\n' "$cc_json" >"$here/compile_commands.json"
+# Written to a temp file and renamed: concurrent builds (the tests) never see it half written.
+printf '%s\n]\n' "$cc_json" >"$here/compile_commands.json.$$"
+mv "$here/compile_commands.json.$$" "$here/compile_commands.json"
 
 # shellcheck disable=SC2086
 $cc $cflags -c src/port.c -o "$out/port.o"

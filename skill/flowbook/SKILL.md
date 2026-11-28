@@ -343,6 +343,27 @@ anchored to a `file + symbol` like a node, and prints a summary: counts, drops, 
   come out unresolved, and an ambiguous name needs `sig`. Non-zero drops mean the timings and
   sequences have gaps.
 
+### Reference flows
+
+A reference flow (`.flowbook/flows/ref.<slug>.jsonl`, tag `reference`; `<slug>` is the test name
+with every character outside `A-Za-z0-9._-` replaced by `-`) is the observed behaviour
+of one passing test run: per task, the call tree with repeats folded into loops (`×50`), trace
+events and marks as signal steps, and a `reference` record naming the run, its commits and build.
+It is **generated, never hand-edited**.
+
+- Runs come from a capture store (`--store`, `FLOWBOOK_STORE`, or a `store` record in
+  `.flowbook/config.jsonl`) that the test harness writes. `flowbook trace import` decodes them
+  into a local index; `flowbook trace runs` lists them.
+- Read a run with `flowbook trace show <run>` (`--ctx <task>`, `--depth <n>`, `--json`): the same
+  folded per-task view as the reference, without writing anything. Use it to learn which
+  functions a test exercises, in which task, how often.
+- Promote only passing, clean runs: `flowbook trace promote <run>` refuses a failed verdict,
+  drops, corrupt frames, a dirty build or a commit missing from the clone unless `--force`
+  (recorded in `forced`). Don't force to make a reference look current.
+- A stale reference (nodes stale in `flowbook check`) means the code changed since the run:
+  re-run the test, import and promote again. Don't edit or `stamp` the file.
+- The order between tasks is not shown; only the order within each task is.
+
 ## Example
 
 See [references/example.jsonl](references/example.jsonl) for a complete, valid flow with a

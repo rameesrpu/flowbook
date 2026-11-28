@@ -1,0 +1,717 @@
+import { parseFlow, validateFlow, type Diagnostic, type InstanceRecord } from '@flowbook/core';
+import { describe, expect, it } from 'vitest';
+import type { FnAnchor } from './anchors.js';
+import type { TraceEvent } from './decode.js';
+import {
+  countSteps,
+  refSlug,
+  renderText,
+  setFoldThreshold,
+  signalLabel,
+  summarizeRun,
+  summarizeWithBudget,
+  toFlowRecords,
+  type Item,
+  type RefMeta,
+  type TaskTree,
+} from './summarize.js';
+
+let clock = 0;
+const tick = (): number => (clock += 1);
+
+type Ev = Omit<TraceEvent, 'us' | 'ctx'>;
+
+function fnRef(fn: string | { name: string; file: string }): { fn: string; anchor?: FnAnchor } {
+  if (typeof fn === 'string') return { fn, anchor: { file: 'src/app.c', symbol: fn } };
+  return { fn: fn.name, anchor: { file: fn.file, symbol: fn.name } };
+}
+
+/** Emits enter, the children, exit; `children` are partial events or nested call() results. */
+function call(
+  ctx: string,
+  fn: string | { name: string; file: string },
+  depth: number,
+  children: (TraceEvent | TraceEvent[])[] = [],
+): TraceEvent[] {
+  const f = fnRef(fn);
+  return [
+    { kind: 'enter', us: tick(), ctx, depth, ...f },
+    ...children.flat(),
+    { kind: 'exit', us: tick(), ctx, depth, ...f },
+  ];
+}
+
+function enter(ctx: string, fn: string, depth: number): TraceEvent {
+  return { kind: 'enter', us: tick(), ctx, depth, ...fnRef(fn) };
+}
+
+function ev(ctx: string, e: Ev): TraceEvent {
+  return { ...e, us: tick(), ctx };
+}
+
+const event = (ctx: string, name: string, args: Record<string, number>): TraceEvent =>
+  ev(ctx, { kind: 'event', event: name, args });
+
+const instances: InstanceRecord[] = [{ kind: 'instance', event: 'req_post', arg: 'id' }];
+
+const reference = {
+  kind: 'reference' as const,
+  test: 'requests-50',
+  run: 'r1',
+  commits: { '.': 'abcdef1' },
+  started: '2026-11-28T10:00:00Z',
+  build: 'B1',
+  events: 10,
+  drops: 0,
+  unresolved: 0,
+  maxSteps: 300,
+};
+
+function appRun(n = 50): TraceEvent[] {
+  const kids: TraceEvent[][] = [];
+  for (let i = 1; i <= n; i++) {
+    kids.push(call('app', 'app_kind', 2));
+    kids.push([event('app', 'req_post', { id: i, kind: i % 3 })]);
+    kids.push(call('app', 'stack_post', 2, [call('app', 'mbox_post', 3)]));
+  }
+  return call('app', 'app_task', 1, kids);
+}
+
+function validate(records: unknown[]): Diagnostic[] {
+  const text = records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  const diags: Diagnostic[] = [];
+  const flow = parseFlow(text, 'ref.jsonl', diags);
+  expect(flow).toBeDefined();
+  return [...diags, ...validateFlow(flow!)];
+}
+
+describe('summarizeRun', () => {
+  it('folds 50 identical iterations into ×50', () => {
+    const tasks = summarizeRun(appRun(), { instances });
+    expect(renderText(tasks, { instances })).toEqual([
+      'task app',
+      '  app_task',
+      '    ×50',
+      '      app_kind',
+      '      req_post id 1–50 (50 instances), kind∈{0,1,2}',
+      '      stack_post',
+      '        mbox_post',
+    ]);
+  });
+
+  it('tandem repeat of period 3', () => {
+    const kids: TraceEvent[][] = [];
+    for (let i = 0; i < 4; i++) for (const f of ['a', 'b', 'c']) kids.push(call('t', f, 2));
+    const tasks = summarizeRun(call('t', 'root', 1, kids), { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×4',
+      '      a',
+      '      b',
+      '      c',
+    ]);
+
+    const tasks2 = summarizeRun(
+      call('t', 'root', 1, [call('t', 'a', 2), call('t', 'a', 2), call('t', 'b', 2)]),
+      { instances: [] },
+    );
+    expect(renderText(tasks2, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      a',
+      '    b',
+    ]);
+  });
+
+  it('variants of one function', () => {
+    const kids: TraceEvent[][] = [];
+    for (let i = 0; i < 50; i++) {
+      const y = i === 10 || i === 25 || i === 40;
+      kids.push(call('t', 'step', 2, [call('t', y ? 'y' : 'x', 3)]));
+    }
+    const tasks = summarizeRun(call('t', 'root', 1, kids), { instances: [] });
+    const root = tasks[0]!.items[0] as Extract<Item, { type: 'call' }>;
+    expect(root.children).toHaveLength(1);
+    const v = root.children[0]!;
+    expect(v.type).toBe('variants');
+    if (v.type !== 'variants') return;
+    expect(v.count).toBe(50);
+    expect(v.variants.map((x) => x.count)).toEqual([47, 3]);
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    step ×50, 2 variants, order not kept',
+      '      variant 1: ×47',
+      '        step',
+      '          x',
+      '      variant 2: ×3',
+      '        step',
+      '          y',
+    ]);
+  });
+
+  it('open call at end of capture', () => {
+    const events = [
+      enter('stack', 'stack_task', 1),
+      ...call('stack', 'init', 2),
+      enter('stack', 'mbox_fetch', 2),
+    ];
+    const tasks = summarizeRun(events, { instances: [] });
+    const top = tasks[0]!.items;
+    expect(top).toHaveLength(1);
+    const st = top[0] as Extract<Item, { type: 'call' }>;
+    expect(st.fn.name).toBe('stack_task');
+    expect(st.openAtEnd).toBe(true);
+    expect(st.children.map((c) => (c.type === 'call' ? [c.fn.name, c.openAtEnd] : c.type))).toEqual(
+      [
+        ['init', undefined],
+        ['mbox_fetch', true],
+      ],
+    );
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task stack',
+      '  stack_task (open at end)',
+      '    init',
+      '    mbox_fetch (open at end)',
+    ]);
+  });
+
+  it('unmatched exit is ignored', () => {
+    const events = [
+      { kind: 'exit', us: tick(), ctx: 't', depth: 0, ...fnRef('ghost') } as TraceEvent,
+      ...call('t', 'a', 1, [
+        { kind: 'exit', us: tick(), ctx: 't', depth: 1, ...fnRef('ghost') } as TraceEvent,
+        call('t', 'b', 2),
+      ]),
+    ];
+    const tasks = summarizeRun(events, { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual(['task t', '  a', '    b']);
+  });
+
+  it('exit closes calls opened after the matching one', () => {
+    const events = [
+      enter('t', 'a', 1),
+      enter('t', 'b', 2),
+      { kind: 'exit', us: tick(), ctx: 't', depth: 1, ...fnRef('a') } as TraceEvent,
+      ...call('t', 'c', 1),
+    ];
+    const tasks = summarizeRun(events, { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual(['task t', '  a', '    b', '  c']);
+  });
+
+  it('interleaved tasks are separate and sorted by first activity', () => {
+    const events = [
+      enter('late', 'l', 1),
+      enter('early', 'e', 1),
+      ev('early', { kind: 'mark', event: 'go' }),
+      { kind: 'exit', us: tick(), ctx: 'late', depth: 1, ...fnRef('l') } as TraceEvent,
+      { kind: 'drop', us: tick(), count: 3 } as TraceEvent,
+      { kind: 'exit', us: tick(), ctx: 'early', depth: 1, ...fnRef('e') } as TraceEvent,
+    ];
+    events[0]!.us = 5;
+    events[1]!.us = 1;
+    const tasks = summarizeRun(events, { instances: [] });
+    expect(tasks.map((t) => [t.ctx, t.firstUs])).toEqual([
+      ['early', 1],
+      ['late', 5],
+    ]);
+    expect(renderText(tasks, { instances: [], ctx: 'early' })).toEqual([
+      'task early',
+      '  e',
+      '    mark go',
+    ]);
+  });
+
+  it('same static name in two files', () => {
+    const events = call('t', 'root', 1, [
+      call('t', { name: 'helper', file: 'src/a.c' }, 2),
+      call('t', { name: 'helper', file: 'src/b.c' }, 2),
+    ]);
+    const tasks = summarizeRun(events, { instances: [] });
+    // Different functions: not folded into one loop.
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    helper',
+      '    helper',
+    ]);
+    const recs = toFlowRecords(tasks, { test: 'x', reference }, []);
+    const nodes = recs.filter((r) => r.kind === 'node');
+    expect(nodes.map((n) => [n.id, n.anchor])).toEqual([
+      ['task.t', undefined],
+      ['root', { file: 'src/app.c', symbol: 'root' }],
+      ['helper.a.c', { file: 'src/a.c', symbol: 'helper' }],
+      ['helper.b.c', { file: 'src/b.c', symbol: 'helper' }],
+    ]);
+    expect(validate(recs)).toEqual([]);
+  });
+
+  it('budget cuts deepest level first and keeps signals', () => {
+    const events = call('t', 'a', 1, [
+      call('t', 'b', 2, [call('t', 'c', 3, [event('t', 'deep', { v: 7 })]), call('t', 'd', 3)]),
+    ]);
+    expect(countSteps(summarizeRun(events, { instances: [] }))).toBe(5);
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 4 });
+    expect(cutDepth).toBe(2);
+    expect(countSteps(tasks)).toBe(3);
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  a',
+      '    b (+2 calls below)',
+      '      deep v=7',
+    ]);
+
+    // Without depth on the events, the deepest level comes from the call stack.
+    const noDepth = events.map((e) => {
+      const copy = { ...e };
+      delete copy.depth;
+      return copy;
+    });
+    const nd = summarizeWithBudget(noDepth, { instances: [], maxSteps: 4 });
+    expect(nd.cutDepth).toBe(2);
+    expect(renderText(nd.tasks, { instances: [] })).toEqual(renderText(tasks, { instances: [] }));
+
+    const fits = summarizeWithBudget(events, { instances: [], maxSteps: 5 });
+    expect(fits.cutDepth).toBeUndefined();
+
+    const zero = summarizeWithBudget(events, { instances: [], maxSteps: 1 });
+    expect(zero.cutDepth).toBe(0);
+    expect(renderText(zero.tasks, { instances: [] })).toEqual([
+      'task t',
+      '  task t (+4 calls below)',
+      '  deep v=7',
+    ]);
+    expect(countSteps(zero.tasks)).toBe(2);
+  });
+
+  it('a task whose calls are all cut keeps its node, par and a cut step', () => {
+    const events = [
+      ...call('t1', 'a', 1, [call('t1', 'b', 2)]),
+      ...call('t2', 'c', 1, [call('t2', 'd', 2)]),
+    ];
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 1 });
+    expect(cutDepth).toBe(0);
+    expect(countSteps(tasks)).toBe(2);
+    const recs = toFlowRecords(tasks, { test: 'cut', reference, cutDepth }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'node').map((n) => n.id)).toEqual(['task.t1', 'task.t2']);
+    expect(
+      recs.filter((r) => r.kind === 'step').map((s) => [s.from, s.to, s.type, s.label]),
+    ).toEqual([
+      ['task.t1', 'task.t1', 'signal', 'task t1 (+2 calls below)'],
+      ['task.t2', 'task.t2', 'signal', 'task t2 (+2 calls below)'],
+    ]);
+    expect(recs.filter((r) => r.kind === 'block').map((b) => [b.type, b.label, b.steps])).toEqual([
+      ['par', 'task t1', ['s1']],
+      ['par', 'task t2', ['s2']],
+    ]);
+    expect((recs[0] as { entry?: string }).entry).toBe('task.t1');
+  });
+
+  it('refolds a loop body', () => {
+    const kids: TraceEvent[][] = [];
+    for (let i = 0; i < 2; i++) for (const f of ['a', 'a', 'b']) kids.push(call('t', f, 2));
+    const tasks = summarizeRun(call('t', 'root', 1, kids), { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      ×2',
+      '        a',
+      '      b',
+    ]);
+  });
+
+  it('variants merged over loop iterations are labelled as totals', () => {
+    const step = (f: string): TraceEvent[] => call('t', 'step', 3, [call('t', f, 4)]);
+    const events = call('t', 'root', 1, [
+      call('t', 'handle', 2, [step('x'), step('y')]),
+      call('t', 'handle', 2, [step('x'), step('x'), step('y')]),
+    ]);
+    const tasks = summarizeRun(events, { instances: [] });
+    expect(renderText(tasks, { instances: [] })).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      handle',
+      '        step ×5 in total, 2 variants, order not kept',
+      '          variant 1: ×3 in total',
+      '            step',
+      '              x',
+      '          variant 2: ×2 in total',
+      '            step',
+      '              y',
+    ]);
+    const recs = toFlowRecords(tasks, { test: 'v', reference }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'block').map((b) => b.label)).toEqual([
+      'task t',
+      '×2',
+      'step ×5 in total, 2 variants, order not kept',
+      'variant 1: ×3 in total',
+      'variant 2: ×2 in total',
+    ]);
+  });
+
+  it('countSteps counts loop and variant contents once', () => {
+    const tasks = summarizeRun(appRun(), { instances });
+    // app_task, app_kind, req_post, stack_post, mbox_post
+    expect(countSteps(tasks)).toBe(5);
+  });
+});
+
+/** Seeded generator of repetitive runs: patterns with rare changes, signals, open roots. */
+function randomRun(seed: number): TraceEvent[] {
+  let state = seed >>> 0;
+  const r = (): number => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const pick = <T>(a: T[]): T => a[Math.floor(r() * a.length)]!;
+  const out: TraceEvent[] = [];
+  let us = 0;
+  const signals = seed % 2 ? 0.2 : 0;
+  const noise = seed % 3 ? 0.05 : 0.002;
+  const anchorOf = (f: string, file = 'a.c'): FnAnchor => ({ file, symbol: f });
+  const body = (ctx: string, depth: number, reps: number): void => {
+    const pat = Array.from({ length: 1 + Math.floor(r() * 4) }, () => pick(['a', 'b', 'c', 'x']));
+    for (let k = 0; k < reps; k++) {
+      for (const f0 of pat) {
+        if (r() < signals) {
+          out.push({
+            kind: 'event',
+            us: us++,
+            ctx,
+            event: pick(['ev', 'req']),
+            args: { id: k % 9 },
+          });
+          continue;
+        }
+        if (r() < 0.02) out.push({ kind: 'mark', us: us++, ctx, event: 'm' });
+        const f = r() < noise ? pick(['a', 'b', 'y']) : f0;
+        const anchor = anchorOf(f, r() < 0.05 ? 'b.c' : 'a.c');
+        out.push({ kind: 'enter', us: us++, ctx, depth, fn: f, anchor });
+        if (depth < 4 && r() < 0.3) body(ctx, depth + 1, 3);
+        if (r() < 0.01) out.push({ kind: 'exit', us: us++, ctx, depth, fn: 'ghost' });
+        out.push({ kind: 'exit', us: us++, ctx, depth, fn: f, anchor });
+      }
+    }
+  };
+  for (const ctx of ['t1', 't2', 'isr']) {
+    if (r() < 0.6) {
+      out.push({ kind: 'enter', us: us++, ctx, depth: 1, fn: 'root', anchor: anchorOf('root') });
+      body(ctx, 2, 80 + Math.floor(r() * 80));
+      if (r() < 0.3) {
+        out.push({ kind: 'exit', us: us++, ctx, depth: 1, fn: 'root', anchor: anchorOf('root') });
+      }
+    } else body(ctx, 1, 60);
+  }
+  return out;
+}
+
+/** Folds with the given threshold (Infinity = fold each list once, at its end). */
+function withThreshold<T>(n: number, f: () => T): T {
+  const before = setFoldThreshold(n);
+  try {
+    return f();
+  } finally {
+    setFoldThreshold(before);
+  }
+}
+
+describe('streaming', () => {
+  it('folds a long open-ended task the same as before', () => {
+    const events: TraceEvent[] = [enter('app', 'app_task', 1)];
+    for (let i = 1; i <= 10000; i++) {
+      events.push(...call('app', 'app_kind', 2));
+      events.push(event('app', 'req_post', { id: i, kind: i % 3 }));
+      events.push(...call('app', 'stack_post', 2, [call('app', 'mbox_post', 3)]));
+    }
+    const tasks = summarizeRun(events, { instances });
+    expect(renderText(tasks, { instances })).toEqual([
+      'task app',
+      '  app_task (open at end)',
+      '    ×10000',
+      '      app_kind',
+      '      req_post id 1–10000 (10000 instances), kind∈{0,1,2}',
+      '      stack_post',
+      '        mbox_post',
+    ]);
+    const atEnd = withThreshold(Infinity, () => summarizeRun(events, { instances }));
+    expect(JSON.stringify(tasks)).toBe(JSON.stringify(atEnd));
+  });
+
+  it('incremental folding gives the same trees as folding at the end', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const events = randomRun(seed);
+      for (const maxDepth of [undefined, 2, 0]) {
+        const want = JSON.stringify(
+          withThreshold(Infinity, () => summarizeRun(events, { instances: [], maxDepth })),
+        );
+        for (const th of [1, 5, 32]) {
+          const got = withThreshold(th, () => summarizeRun(events, { instances: [], maxDepth }));
+          expect(JSON.stringify(got), `seed ${seed} maxDepth ${maxDepth} threshold ${th}`).toBe(
+            want,
+          );
+        }
+      }
+    }
+  });
+
+  it('reads one-shot iterators once and factories once per pass', () => {
+    const events = call('t', 'a', 1, [
+      call('t', 'b', 2, [call('t', 'c', 3, [event('t', 'deep', { v: 7 })]), call('t', 'd', 3)]),
+    ]);
+    function* gen(): Generator<TraceEvent> {
+      yield* events;
+    }
+    expect(renderText(summarizeRun(gen(), { instances: [] }), { instances: [] })).toEqual(
+      renderText(summarizeRun(events, { instances: [] }), { instances: [] }),
+    );
+    let passes = 0;
+    const factory = (): Iterable<TraceEvent> => {
+      passes++;
+      return gen();
+    };
+    const viaFactory = summarizeWithBudget(factory, { instances: [], maxSteps: 4 });
+    expect(viaFactory.cutDepth).toBe(2);
+    expect(passes).toBe(2);
+    expect(() => summarizeWithBudget(gen(), { instances: [], maxSteps: 4 })).toThrow(/factory/);
+    expect(summarizeWithBudget(gen(), { instances: [], maxSteps: 5 }).cutDepth).toBeUndefined();
+  });
+});
+
+describe('JSON round-trip', () => {
+  it('keeps totals and task cuts', () => {
+    const step = (f: string): TraceEvent[] => call('v', 'step', 3, [call('v', f, 4)]);
+    const events = [
+      ...call('v', 'root', 1, [
+        call('v', 'handle', 2, [step('x'), step('y')]),
+        call('v', 'handle', 2, [step('x'), step('x'), step('y')]),
+      ]),
+      ...call('c', 'a', 1, [call('c', 'b', 2)]),
+    ];
+    const totalTasks = summarizeRun(events, { instances: [] });
+    const cutTasks = summarizeRun(events, { instances: [], maxDepth: 0 });
+    const tasks = [totalTasks[0]!, cutTasks[1]!];
+    expect(tasks[1]!.cutCalls).toBe(2);
+    const lines = renderText(tasks, { instances: [] });
+    expect(lines).toContain('        step ×5 in total, 2 variants, order not kept');
+    expect(lines).toContain('  task c (+2 calls below)');
+    const copy = JSON.parse(JSON.stringify(tasks)) as TaskTree[];
+    expect(renderText(copy, { instances: [] })).toEqual(lines);
+    expect(countSteps(copy)).toBe(countSteps(tasks));
+    expect(JSON.stringify(toFlowRecords(copy, { test: 'j', reference }, []))).toBe(
+      JSON.stringify(toFlowRecords(tasks, { test: 'j', reference }, [])),
+    );
+  });
+});
+
+describe('signalLabel', () => {
+  const sig = (
+    kind: 'event' | 'mark',
+    name: string,
+    argNames: string[],
+    values: number[][],
+  ): Extract<Item, { type: 'signal' }> => ({ type: 'signal', kind, name, argNames, values });
+
+  it('formats values', () => {
+    expect(signalLabel(sig('event', 'send', ['to'], [[2, 2, 2]]), [])).toBe('send to=2');
+    expect(signalLabel(sig('event', 'send', ['to'], [[2, 0, 1, 0]]), [])).toBe('send to∈{0,1,2}');
+    expect(signalLabel(sig('event', 'send', ['to'], [[4, 3, 2, 1]]), [])).toBe('send to∈{1,2,3,4}');
+    expect(signalLabel(sig('event', 'send', ['to'], [[5, 10, 1, 3, 4]]), [])).toBe('send to 1–10');
+    expect(signalLabel(sig('event', 'tick', [], []), [])).toBe('tick');
+    expect(signalLabel(sig('mark', 'startup_done', [], []), [])).toBe('mark startup_done');
+    expect(
+      signalLabel(
+        sig(
+          'event',
+          'req_post',
+          ['id', 'kind'],
+          [
+            [1, 2, 3],
+            [0, 0, 0],
+          ],
+        ),
+        instances,
+      ),
+    ).toBe('req_post id∈{1,2,3} (3 instances), kind=0');
+  });
+});
+
+describe('toFlowRecords', () => {
+  const meta: RefMeta = { test: 'requests 50', reference };
+
+  it('output passes core validation', () => {
+    const events = [
+      ...appRun(),
+      ...call('stack', 'stack_task', 1, [
+        call('stack', 'mbox_fetch', 2),
+        ev('stack', { kind: 'mark', event: 'ready' }),
+      ]),
+      ev('isr', { kind: 'mark', event: 'irq' }),
+    ];
+    const kids: TraceEvent[][] = [];
+    for (let i = 0; i < 6; i++)
+      kids.push(call('w', 'step', 2, [call('w', i === 1 ? 'y' : 'x', 3)]));
+    events.push(...call('w', 'worker', 1, kids));
+
+    const tasks = summarizeRun(events, { instances });
+    const recs = toFlowRecords(tasks, meta, instances);
+    expect(validate(recs)).toEqual([]);
+
+    expect(recs[0]).toMatchObject({
+      kind: 'flow',
+      id: 'ref.requests-50',
+      title: 'Reference: requests 50',
+      tags: ['reference'],
+      entry: 'task.app',
+    });
+    const flow = recs[0] as { summary: string };
+    expect(flow.summary).toBe(
+      'Reference flow for test `requests 50`, generated by `flowbook trace promote`; do not edit. ' +
+        'Tasks: app, stack, isr, w. Sections are per task; the order between tasks is not implied.',
+    );
+    expect(recs[1]).toEqual(reference);
+
+    const steps = recs.filter((r) => r.kind === 'step');
+    expect(steps.map((s) => s.seq)).toEqual(steps.map((_, i) => i + 1));
+    expect(steps.map((s) => s.id)).toEqual(steps.map((_, i) => `s${i + 1}`));
+    expect(steps.length).toBe(countSteps(tasks));
+    expect(steps.slice(0, 5).map((s) => [s.from, s.to, s.type, s.label])).toEqual([
+      ['task.app', 'app_task', 'call', 'app_task'],
+      ['app_task', 'app_kind', 'call', 'app_kind'],
+      ['app_task', 'app_task', 'signal', 'req_post id 1–50 (50 instances), kind∈{0,1,2}'],
+      ['app_task', 'stack_post', 'call', 'stack_post'],
+      ['stack_post', 'mbox_post', 'call', 'mbox_post'],
+    ]);
+    const isrStep = steps.find((s) => s.label === 'mark irq')!;
+    expect([isrStep.from, isrStep.to]).toEqual(['task.isr', 'task.isr']);
+
+    const blocks = recs.filter((r) => r.kind === 'block');
+    expect(blocks.map((b) => [b.id, b.type, b.label, b.steps.length])).toEqual([
+      ['b1', 'par', 'task app', 5],
+      ['b2', 'loop', '×50', 4],
+      ['b3', 'par', 'task stack', 3],
+      ['b4', 'par', 'task isr', 1],
+      ['b5', 'par', 'task w', 5],
+      ['b6', 'loop', 'step ×6, 2 variants, order not kept', 4],
+      ['b7', 'loop', 'variant 1: ×5', 2],
+      ['b8', 'loop', 'variant 2: ×1', 2],
+    ]);
+
+    const again = toFlowRecords(summarizeRun(events, { instances }), meta, instances);
+    expect(JSON.stringify(again)).toBe(JSON.stringify(recs));
+  });
+
+  it('notes the cut depth in the summary', () => {
+    const events = call('t', 'a', 1, [call('t', 'b', 2, [call('t', 'c', 3)])]);
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 2 });
+    const recs = toFlowRecords(tasks, { test: 't', reference, cutDepth }, []);
+    expect((recs[0] as { summary: string }).summary).toMatch(
+      / Calls deeper than level 2 are folded into their callers\.$/,
+    );
+    expect(validate(recs)).toEqual([]);
+  });
+});
+
+describe('node ids', () => {
+  it('suffixes ids that slug alike', () => {
+    const events = [
+      ...call('Tmr Svc', 'operator+', 1),
+      ...call('Tmr-Svc', 'operator-', 1),
+      ...call('Tmr-Svc', '_start', 1),
+    ];
+    const tasks = summarizeRun(events, { instances: [] });
+    const recs = toFlowRecords(tasks, { test: 'ids', reference }, []);
+    expect(validate(recs)).toEqual([]);
+    expect(recs.filter((r) => r.kind === 'node').map((n) => [n.id, n.title])).toEqual([
+      ['task.Tmr-Svc', 'task Tmr Svc'],
+      ['task.Tmr-Svc-2', 'task Tmr-Svc'],
+      ['operator-', 'operator+'],
+      ['operator--2', 'operator-'],
+      ['fn._start', '_start'],
+    ]);
+  });
+});
+
+describe('refSlug', () => {
+  it('replaces characters outside [A-Za-z0-9._-]', () => {
+    expect(refSlug('requests 50')).toBe('requests-50');
+    expect(refSlug('a/b:c_d.e-f')).toBe('a-b-c_d.e-f');
+  });
+});
+
+describe('budget search', () => {
+  /** The scan the budget used to do: deepest-1, deepest-2, …, 0; first that fits, else 0. */
+  function linearCut(events: TraceEvent[], maxSteps: number): number | undefined {
+    const deepest = Math.max(...events.map((e) => e.depth ?? 0));
+    if (countSteps(summarizeRun(events, { instances: [] })) <= maxSteps) return undefined;
+    for (let d = deepest - 1; d > 0; d--) {
+      if (countSteps(summarizeRun(events, { instances: [], maxDepth: d })) <= maxSteps) return d;
+    }
+    return 0;
+  }
+
+  /** A chain `n1 → n2 → … → nD`, each level with two distinct leaves, so steps grow with depth. */
+  function deepRun(depth: number): TraceEvent[] {
+    const level = (k: number): TraceEvent[] =>
+      call('t', `n${k}`, k, [
+        call('t', `l${k}a`, k + 1),
+        ...(k < depth ? [level(k + 1)] : []),
+        call('t', `l${k}b`, k + 1),
+      ]);
+    return level(1);
+  }
+
+  it('bisects the cut depth: same choice as the linear scan, logarithmic passes', () => {
+    const D = 64;
+    const events = deepRun(D);
+    const full = countSteps(summarizeRun(events, { instances: [] }));
+    for (const maxSteps of [1, 2, 3, 10, 50, 100, 150, full - 1, full]) {
+      let passes = 0;
+      const factory = (): Iterable<TraceEvent> => {
+        passes++;
+        return events;
+      };
+      const got = summarizeWithBudget(factory, { instances: [], maxSteps });
+      const want = linearCut(events, maxSteps);
+      expect(got.cutDepth, `maxSteps ${maxSteps}`).toBe(want);
+      const wantTasks =
+        want === undefined
+          ? summarizeRun(events, { instances: [] })
+          : summarizeRun(events, { instances: [], maxDepth: want });
+      expect(JSON.stringify(got.tasks)).toBe(JSON.stringify(wantTasks));
+      // full pass + deepest-1 + ⌈log2 D⌉ bisection passes (the linear scan needed up to D).
+      expect(passes, `maxSteps ${maxSteps}`).toBeLessThanOrEqual(2 + Math.ceil(Math.log2(D)));
+    }
+  });
+
+  it('known limit: inline dispatch loop without per-iteration call', () => {
+    // for (;;) { recv(); switch (msg) { case A: handleA(); … } } — no wrapper function per
+    // iteration, and the handler varies with the data. Folding finds no period in the task's
+    // flat call list, so it stays long; this pins today's output, not the wanted one.
+    let state = 12345;
+    const rnd = (): number => {
+      state = (state * 1664525 + 1013904223) >>> 0;
+      return state / 4294967296;
+    };
+    const handlers = ['handleA', 'handleB', 'handleC', 'handleD'];
+    const events: TraceEvent[] = [enter('disp', 'dispatch_task', 1)];
+    for (let i = 0; i < 2000; i++) {
+      events.push(...call('disp', 'recv', 2));
+      const h = handlers[Math.floor(rnd() * handlers.length)]!;
+      events.push(...call('disp', h, 2, [call('disp', 'reply', 3)]));
+    }
+    const full = summarizeRun(events, { instances: [] });
+    const fullSteps = countSteps(full);
+    const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 300 });
+    const lines = renderText(tasks, { instances: [] });
+    expect(fullSteps).toBe(4126);
+    expect(cutDepth).toBe(1);
+    expect(countSteps(tasks)).toBe(1);
+    expect(lines).toEqual(['task disp', '  dispatch_task (open at end) (+6000 calls below)']);
+  });
+});

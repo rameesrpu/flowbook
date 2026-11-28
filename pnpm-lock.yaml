@@ -101,6 +101,9 @@ importers:
       '@flowbook/resolver':
         specifier: workspace:*
         version: link:../resolver
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   packages/webview:
     dependencies:

@@ -1,9 +1,10 @@
 /*
- * trace-sample <ring-file> [ring-bytes=1048576] [wait-reader-ms=0]
+ * trace-sample <ring-file> [ring-bytes=1048576] [wait-reader-ms=0] [requests=50]
  *
  * Maps <ring-file> as the fbtrace ring, starts the stack and app tasks and
  * exits after the app's last callback. With wait-reader-ms, waits that long
- * for a reader (fbtrace-drain) to attach before starting.
+ * for a reader (fbtrace-drain) to attach before starting. The app posts
+ * <requests> requests (at least 1).
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Ramees Puzakkal
@@ -28,8 +29,9 @@ static void system_start(void) {
 __attribute__((no_instrument_function)) int main(int argc, char **argv) {
   uint32_t ring_bytes = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 1048576u;
   uint32_t wait_ms = argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
-  if (argc < 2) {
-    fprintf(stderr, "usage: trace-sample <ring-file> [ring-bytes] [wait-reader-ms]\n");
+  if (argc > 4) app_requests = (uint32_t)strtoul(argv[4], NULL, 0);
+  if (argc < 2 || app_requests == 0) {
+    fprintf(stderr, "usage: trace-sample <ring-file> [ring-bytes] [wait-reader-ms] [requests]\n");
     return 2;
   }
   if (port_trace_init(argv[1], ring_bytes) != 0) {

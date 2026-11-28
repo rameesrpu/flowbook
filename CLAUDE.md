@@ -31,6 +31,9 @@ pnpm test                  # vitest: packages/*/src/**/*.test.ts (needs core/res
 pnpm flowbook check --strict --root fixtures/cpp-sample   # CLI from packages/cli/dist
 pnpm flowbook trace decode <capture> --elf <file> --root <dir>   # fbtrace capture → anchored events
 pnpm flowbook check --strict --root fixtures/trace-sample
+fixtures/trace-sample/run-test.sh fixtures/trace-sample/build/store requests-50   # a run into the fixture's store
+pnpm flowbook trace import --root fixtures/trace-sample                          # store runs → .flowbook/cache index
+pnpm flowbook trace promote <run> --root fixtures/trace-sample                   # run → .flowbook/flows/ref.<slug>.jsonl
 pnpm flowbook sites --root fixtures/cpp-sample            # connection sites + one summary line per rule
 pnpm --filter @flowbook/webview dev                       # webview harness on the fixture
 pnpm --filter flowbook package                            # → packages/extension/flowbook-*.vsix

@@ -7,9 +7,10 @@
 
 #include <stdint.h>
 
-#define APP_REQUESTS 50
+/* Requests the app posts; main sets it from argv before the tasks start (default 50). */
+extern uint32_t app_requests;
 
-/* Task body: posts APP_REQUESTS requests, then returns. */
+/* Task body: posts app_requests requests, then returns. */
 void app_task(void);
 /* Stack callback, once per request; shuts the system down after the last. */
 void app_on_done(uint32_t id, uint32_t status);

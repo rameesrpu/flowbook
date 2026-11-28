@@ -12,17 +12,16 @@ How to use it:
   **waiting on the user**.
 - Keep entries one or two lines. Detail belongs in the design doc, the plan or the commit.
 
-## Current state (2026-11-28, session 5)
+## Current state (2026-11-29, session 6)
 
-- P1 (trace library and capture format) built subagent-driven on `design-3-code-intelligence`
-  (merged into `main` and pushed, `d47e1b9`): `clib/fbtrace` (library, `fbtrace-drain`, FORMAT.md, porting README),
-  `packages/trace` (ELF reader, capture parser, decode), `flowbook trace decode`,
-  `fixtures/trace-sample` with end-to-end tests in CI. Final review on Fable; its fix wave and one
-  follow-up round are in. Full CI sequence green.
-- Next: P2 brainstorm → design → plan in a new session (user, 2026-11-28), built against
-  `fixtures/trace-sample`; the P1 hardware check runs in parallel on the user's board (Monday).
-- Toolchains now installed: `aarch64-linux-gnu-gcc` 15.2, `clangd` 21, TI Arm Clang 5.1.1 (in
-  CCS). R5 check done (P1 ruling 16); static aarch64 drain built outside the repo for the board.
+- P2 (trace import and reference flows) built subagent-driven on `design-3-p2-reference-flows`
+  (not pushed): capture store + `run.json` manifests, SQLite index under `.flowbook/cache`,
+  summarizer (per-task call trees, loop folding, 300-step budget), `flowbook trace import / runs /
+show / promote`, `reference` record in the flow schema, `check` evidence warning,
+  `fixtures/trace-sample` harness + checked-in `ref.requests-50`. Final review on Fable, one fix
+  wave, scoped re-review. Full CI sequence green.
+- Next: push/merge approval (user); P2 hardware check alongside the P1 one; decide fold rule for
+  inline dispatch loops (P2 open point) before the P3 brainstorm.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -35,6 +34,8 @@ How to use it:
 - [x] Push `main` (design 2 merge) to `origin`; merged branches deleted (user, 2026-11-22).
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
 - [x] Push `design-3-code-intelligence` and merge into `main` (user, 2026-11-28; `d47e1b9`).
+- [ ] Push `design-3-p2-reference-flows` and merge into `main`.
+- [ ] P2 hardware check (list under P2 open points), with the P1 one.
 - [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
       without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
 - [ ] Publishing name (npm `flowbook` / `flowbook-cli` are taken) — only needed before release.
@@ -216,8 +217,8 @@ Rulings (build):
     with a warning.
 12. Fingerprints ignore any `FB_[A-Z0-9_]+(...)` statement (spec default). Cost: an unrelated
     `FB_*` macro hides changes from staleness.
-13. `fixtures/trace-sample/.flowbook` holds config + instance only; rules and machines join in P2.
-    Cost: spec deviation, small.
+13. `fixtures/trace-sample/.flowbook` holds config + instance only. Revised in P2 (P2 design
+    call 12): rules and machines join with cross-task hops, not in P2. Cost: spec deviation, small.
 14. Reviews: task reviewers on Tasks 1, 4, 7 (each needed one fix round); Tasks 3, 4, 5, 6, 7, 8
     partly run in parallel on disjoint files; final review on Fable plus one extra targeted round
     for an exclusive-access regression the fix wave introduced. Cost: tokens.
@@ -239,3 +240,50 @@ Open points:
       args; re-init with a different port struct; a skip after the last fold of a run stays
       uncounted until the next record; a reboot finished between drain polls with generation 1
       is missed (restart the drain after a reboot).
+
+### P2 — Trace import and reference flows (built 2026-11-29)
+
+Design `docs/superpowers/specs/2026-11-28-reference-flows-design.md` (calls 1–12), plan
+`docs/superpowers/plans/2026-11-28-reference-flows.md`. Branch `design-3-p2-reference-flows`.
+
+Rulings (build):
+
+1. Tasks 1, 2, 4 dispatched in parallel (disjoint files), then 3; coordinator owns
+   `packages/trace/src/index.ts` exports. Cost: a conflict if an agent strays.
+2. Duplicate-name node ids use `.` (`helper.a.c`), not `@`: core's Id disallows `@`. Cost: none known.
+3. Variant counts in merged loops stay totals, labelled "in total". Cost: longer labels.
+4. Task 5 ran parallel to the Task 4 review, Task 6 parallel to reviews. Cost: wording drift (none seen).
+5. Task 7 added: streamed events, incremental folding, refusals checked before events load, ring
+   `max(1 MiB, n×1024)`. Cost: summarizer churn after its review.
+6. Import still holds all decoded events (~360 B/event) — deferred until the hardware event count
+   is known. Cost: ~10 GB at 30 M events.
+7. Dev harness `root=trace` added by the coordinator. Cost: none.
+8. Final review fixes: budget bisects cut depth (≤ 2 + ⌈log2 D⌉ passes; early abort skipped —
+   folding can shrink a list late, so a running count is no lower bound); manifest commits must be
+   hex 7–64 and resolve via `rev-parse`; `verified` holds the full SHA, `reference.commits` keeps the
+   manifest's strings; `import --promote` exits 1 on any refusal or slug collision; unchanged
+   `run.json` skips file hashing; missing store dir is an error. Cost: a store whose files change
+   under an unchanged `run.json` is not re-verified.
+9. Not fixed, logged: `show --json` prints raw value arrays (M3); task order by first activity can
+   flip between runs and renumber ids (M4); C++ overloads in one file share an anchor (M6, P1 limit).
+
+Volume (fixture, 100 k requests): 2.8 M events, 0 drops; import 29 s / 999 MB RSS; promote 30 s /
+231 MB → 19 steps; show 26 s / 205 MB.
+
+Open points:
+
+- [ ] **Inline dispatch loops don't fold** (`for(;;){ recv(); switch… handleX(); }` with no
+      per-iteration call): 2000 iterations → 4126 steps, budget cuts to depth 1 = one step. Pinned
+      by a known-limit test. Decide before P3 (variants over periodic blocks + a tandem pass after
+      variants). Memory is O(n) when a trace doesn't fold.
+- [ ] Hardware check: events per conformance test; import time, RSS and index size; promote step
+      count and whether loops read well on the cyclic path; unresolved function count; harness
+      writes `run.json` (commits per repo, dirty, hashes) with those commits present locally.
+- [ ] Budget bisect assumes step count never shrinks as depth grows (re-review residual; no
+      counterexample found). If a hardware run shows a too-shallow cut, compare with a linear scan.
+- [ ] Import memory (rule 6) once the event count is known.
+- [ ] Task order stability (M4) before P3's diff.
+- [ ] Deferred minors: `runs` creates the index with no store dir; refusal texts not bare codes;
+      unstamped warning wording; corrupt/single-reason refusal tests; SQLite ExperimentalWarning in
+      vitest output; e2e imports into the fixture's real index; `sm_set` labels lose from/to
+      (machines, later).
