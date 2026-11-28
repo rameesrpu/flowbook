@@ -7,3 +7,16 @@ export { decode, type DecodeInput, type DecodeSummary, type TraceEvent } from '.
 export { compiledFiles, functionAnchors, type AnchorResult, type FnAnchor } from './anchors.js';
 export { listRunDirs, readRun, resolveStore, RunManifest, type StoredRun } from './store.js';
 export { INDEX_SCHEMA_VERSION, TraceIndex, type RunRow } from './db.js';
+export {
+  countSteps,
+  refSlug,
+  renderText,
+  signalLabel,
+  summarizeRun,
+  summarizeWithBudget,
+  toFlowRecords,
+  type FnRef,
+  type Item,
+  type RefMeta,
+  type TaskTree,
+} from './summarize.js';
