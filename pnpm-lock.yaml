@@ -35,6 +35,9 @@ importers:
       '@flowbook/resolver':
         specifier: workspace:*
         version: link:../resolver
+      '@flowbook/trace':
+        specifier: workspace:*
+        version: link:../trace
     devDependencies:
       esbuild:
         specifier: ^0.28.2
