@@ -1,6 +1,13 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve as resolvePath } from 'node:path';
-import { CONNECTIONS_FILE, MACHINES_FILE, type Anchor } from '@flowbook/core';
+import {
+  CONNECTIONS_FILE,
+  MACHINES_FILE,
+  type Anchor,
+  type Diagnostic,
+  type InstanceRecord,
+  type Workspace,
+} from '@flowbook/core';
 import {
   anchorDiagnostics,
   buildConnectionIndex,
@@ -25,7 +32,15 @@ import {
   type Resolver,
   type SymbolInfo,
 } from '@flowbook/resolver';
-import { compiledFiles, decode, functionAnchors, parseElf } from '@flowbook/trace';
+import {
+  compiledFiles,
+  decode,
+  functionAnchors,
+  parseElf,
+  resolveStore,
+  type AnchorResult,
+  type ElfFunction,
+} from '@flowbook/trace';
 import { displayPath, formatDiagnostic, sortDiagnostics, type Io } from './io.js';
 
 export interface Context {
@@ -40,7 +55,10 @@ const skipped =
   (path, reason) =>
     ctx.io.err(`warning: skipped ${displayPath(ctx.root, path)}: ${reason}`);
 
-export function check(ctx: Context, opts: { strict?: boolean; json?: boolean } = {}): number {
+export function check(
+  ctx: Context,
+  opts: { strict?: boolean; json?: boolean; store?: string } = {},
+): number {
   const ws = readWorkspace(ctx.root);
   const statuses = checkAnchors(ws, sourceReader(ctx.root), ctx.resolver, fileLister(ctx.root));
   const hasMachines = (ws.connections.machines ?? []).length > 0;
@@ -55,6 +73,7 @@ export function check(ctx: Context, opts: { strict?: boolean; json?: boolean } =
     ...anchorDiagnostics(statuses, opts.strict),
     ...(index?.diagnostics ?? []),
     ...(machineIndex?.diagnostics ?? []),
+    ...evidenceDiagnostics(ctx.root, ws, opts.store),
   ]);
   const errors = diagnostics.filter((d) => d.severity === 'error').length;
   if (opts.json) {
@@ -72,6 +91,36 @@ export function check(ctx: Context, opts: { strict?: boolean; json?: boolean } =
     );
   }
   return errors > 0 ? 1 : 0;
+}
+
+/** The capture store from --store, FLOWBOOK_STORE or the config's store record. */
+export function storeDir(root: string, ws: Workspace, flag?: string): string | undefined {
+  return resolveStore(root, {
+    flag,
+    env: process.env.FLOWBOOK_STORE,
+    config: ws.config.store?.path,
+  });
+}
+
+/**
+ * Warns about references whose run is gone from the store. Only when a store is configured and
+ * its directory exists: CI has no store, and that is not an error.
+ */
+function evidenceDiagnostics(root: string, ws: Workspace, flag?: string): Diagnostic[] {
+  const store = storeDir(root, ws, flag);
+  if (store === undefined || !existsSync(store)) return [];
+  return ws.flows.flatMap((f) =>
+    f.reference && !existsSync(join(store, 'runs', f.reference.run, 'run.json'))
+      ? [
+          {
+            severity: 'warning' as const,
+            file: f.file,
+            line: f.reference.line,
+            message: `evidence unavailable: run ${f.reference.run} is not in the capture store`,
+          },
+        ]
+      : [],
+  );
 }
 
 const unknownSources = (n: number) => `, ${n} unknown source state${n === 1 ? '' : 's'}`;
@@ -444,6 +493,38 @@ export function errorLine(e: unknown): string {
   return `error: ${msg.replace(/^error: /, '')}`;
 }
 
+/** What decoding needs from the workspace: function anchors and the instance config. */
+export interface DecodeSetup {
+  anchorOf: (fn: ElfFunction) => AnchorResult;
+  instances: InstanceRecord[];
+  /** Messages without the `warning: ` prefix. */
+  warnings: string[];
+}
+
+/**
+ * Anchors functions against the files in compile_commands.json (`compileCommands`, else
+ * `<root>/` or `<root>/build/`), or against every source file when there is none.
+ */
+export function decodeSetup(ctx: Context, compileCommands?: string): DecodeSetup {
+  const warnings: string[] = [];
+  const ccPath = [
+    compileCommands,
+    join(ctx.root, 'compile_commands.json'),
+    join(ctx.root, 'build', 'compile_commands.json'),
+  ].find((p) => p !== undefined && (p === compileCommands || existsSync(p)));
+  let files = ccPath === undefined ? undefined : compiledFiles(ctx.root, ccPath);
+  if (files === undefined) {
+    warnings.push('no compile_commands.json; resolving against all source files');
+    files = listSourceFiles(ctx.root);
+  }
+  const ws = readWorkspace(ctx.root);
+  return {
+    anchorOf: functionAnchors(ctx.resolver, ctx.root, files),
+    instances: ws.config.instances ?? [],
+    warnings,
+  };
+}
+
 /**
  * Decodes a fbtrace capture against its ELF into anchored events (JSONL with --out) and prints
  * a summary. Exit 1 on a decode error, or with --strict when anything is unresolved, ambiguous,
@@ -469,25 +550,16 @@ export function traceDecode(
     return 1;
   }
   try {
-    const ccPath = [
-      opts.compileCommands,
-      join(ctx.root, 'compile_commands.json'),
-      join(ctx.root, 'build', 'compile_commands.json'),
-    ].find((p) => p !== undefined && (p === opts.compileCommands || existsSync(p)));
-    let files = ccPath === undefined ? undefined : compiledFiles(ctx.root, ccPath);
-    if (files === undefined) {
-      ctx.io.err('warning: no compile_commands.json; resolving against all source files');
-      files = listSourceFiles(ctx.root);
-    }
-    const ws = readWorkspace(ctx.root);
+    const setup = decodeSetup(ctx, opts.compileCommands);
+    for (const w of setup.warnings) ctx.io.err(`warning: ${w}`);
     const elf = readFileSync(opts.elf);
     const pie = parseElf(elf).type === ET_DYN;
     if (pie) ctx.io.err('warning: PIE ELF (ET_DYN): link with -no-pie / fixed addresses');
     const { events, summary } = decode({
       capture: readFileSync(capture),
       elf,
-      anchorOf: functionAnchors(ctx.resolver, ctx.root, files),
-      instances: ws.config.instances ?? [],
+      anchorOf: setup.anchorOf,
+      instances: setup.instances,
     });
     if (opts.out) {
       writeFileSync(opts.out, events.map((e) => JSON.stringify(e) + '\n').join(''));
