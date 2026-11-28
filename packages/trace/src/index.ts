@@ -5,3 +5,4 @@ export { parseElf, type Elf, type ElfFunction } from './elf.js';
 export { parseCapture, type CaptureRecord, type ParsedCapture } from './capture.js';
 export { decode, type DecodeInput, type DecodeSummary, type TraceEvent } from './decode.js';
 export { compiledFiles, functionAnchors, type AnchorResult, type FnAnchor } from './anchors.js';
+export { listRunDirs, readRun, resolveStore, RunManifest, type StoredRun } from './store.js';
