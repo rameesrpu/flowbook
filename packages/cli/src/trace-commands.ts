@@ -45,11 +45,17 @@ function openStore(
   ctx: Context,
   flag: string | undefined,
   rebuild?: boolean,
+  requireDir = false,
 ): { ws: Workspace; store: string; index: TraceIndex } | undefined {
   const ws = readWorkspace(ctx.root);
   const store = storeDir(ctx.root, ws, flag);
   if (store === undefined) {
     ctx.io.err(NO_STORE);
+    return undefined;
+  }
+  // Checked before the index opens, so a mistyped store with --rebuild leaves the index alone.
+  if (requireDir && !existsSync(store)) {
+    ctx.io.err(`error: capture store not found: ${store}`);
     return undefined;
   }
   return { ws, store, index: TraceIndex.open(ctx.root, { rebuild }) };
@@ -128,14 +134,11 @@ export function traceImport(
     ctx.io.err(`error: compile_commands.json not found: ${opts.compileCommands}`);
     return 1;
   }
-  const opened = openStore(ctx, opts.store, opts.rebuild);
+  // Explicit run directories may live outside the store; only a store scan needs the store.
+  const opened = openStore(ctx, opts.store, opts.rebuild, dirs.length === 0);
   if (!opened) return 1;
   const { ws, store, index } = opened;
   try {
-    if (!existsSync(store)) {
-      ctx.io.err(`error: capture store not found: ${store}`);
-      return 1;
-    }
     const setup = lazySetup(ctx, opts.compileCommands);
     const targets =
       dirs.length === 0
