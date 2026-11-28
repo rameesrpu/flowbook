@@ -65,10 +65,15 @@ Symbols in anonymous namespaces have no namespace prefix. `static` functions are
 ```json
 {"kind":"config","version":1}
 {"kind":"group","name":"Networking","paths":["src/net/**"]}
+{"kind":"instance","event":"ar_open","arg":"handle"}
 ```
 
 `group` maps path globs to a named component shown as the top-level box in diagrams; the first
 matching group wins. Unmatched files are grouped by their first directory below the common root.
+
+`instance` (`event`: the `FB_EVENT` name, `arg`: the argument expression as written in the call)
+names which argument of an `FB_EVENT` carries the instance id (a connection, session or channel);
+`flowbook trace decode` adds `instance` to those events.
 
 ## `.flowbook/connections.jsonl`
 

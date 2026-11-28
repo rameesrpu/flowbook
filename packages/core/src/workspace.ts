@@ -43,7 +43,9 @@ export function loadWorkspace(
   machinesFile?: SourceFile,
 ): Workspace {
   const diagnostics: Diagnostic[] = [];
-  const cfg = config ? parseConfig(config.text, config.path, diagnostics) : { groups: [] };
+  const cfg = config
+    ? parseConfig(config.text, config.path, diagnostics)
+    : { groups: [], instances: [] };
   const connections: Connections = connectionsFile
     ? parseConnections(connectionsFile.text, connectionsFile.path, diagnostics)
     : { rules: [], connections: [] };
