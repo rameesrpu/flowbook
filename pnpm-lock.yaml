@@ -90,6 +90,15 @@ importers:
         specifier: ^0.27.1
         version: 0.27.1
 
+  packages/trace:
+    dependencies:
+      '@flowbook/core':
+        specifier: workspace:*
+        version: link:../core
+      '@flowbook/resolver':
+        specifier: workspace:*
+        version: link:../resolver
+
   packages/webview:
     dependencies:
       '@flowbook/core':

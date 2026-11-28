@@ -8,6 +8,9 @@
       "path": "packages/resolver"
     },
     {
+      "path": "packages/trace"
+    },
+    {
       "path": "packages/cli"
     }
   ]
