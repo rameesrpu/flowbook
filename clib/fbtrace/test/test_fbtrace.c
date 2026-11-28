@@ -490,7 +490,8 @@ static void test_skip_counted(void) {
   CHECK(next_frame(&fr) && fr.kind == 6);
   CHECK(next_frame(&fr) && fr.kind == 4 && fr.f[3] == 2);
   CHECK(!next_frame(&fr));
-  CHECK(RING->dropped == 1); /* counted at once; reported by the next writer */
+  /* The skip is in the ring's total once the holder has left; the next writer reports it. */
+  CHECK(RING->dropped == 1);
   FB_EVENT(ev_next, 3u);
   CHECK(RING->dropped == 1);
   CHECK(next_frame(&fr) && !fr.bad && fr.kind == 7 && fr.f[1] == 1);

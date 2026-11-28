@@ -234,7 +234,11 @@ static void resync(void) {
 static uint32_t drain_once(void) {
   uint8_t chunk[CHUNK];
   uint32_t head, n;
-  if (ld(&ring->magic) != RING_MAGIC) return 0; /* (re-)initialisation in progress */
+  if (ld(&ring->magic) != RING_MAGIC) { /* (re-)initialisation in progress */
+    /* Re-attach afterwards even if the generation restarts at the same value (a reboot). */
+    if (!need_attach) resync();
+    return 0;
+  }
   if (need_attach) {
     if (!attach()) return 0;
     need_attach = 0;

@@ -31,12 +31,13 @@ beyond `<stdint.h>`: `fbtrace.h` and `fbtrace.c`. The working example is
 - **Memory.** `fbtrace_init` needs at least `32 + 2 * FBTRACE_MAX_FRAME` bytes, and the data area
   (rounded down to a power of two) must hold two maximum frames, so the smallest ring is 32 + 256
   bytes. For the memory-dump transport, size the ring to hold a whole test.
-- **No exclusive accesses (`FBTRACE_NO_ATOMICS`).** By default the busy flag and the counters use
-  `__atomic` exchange/add (LDREX/STREX on ARMv7). If the first trace call hangs (exclusives on
-  memory without a global monitor, for example uncached or shared memory on a Cortex-R5), build
-  `fbtrace.c` with `-DFBTRACE_NO_ATOMICS`: those become plain volatile accesses, which is valid when
-  `lock` masks interrupts on one core. `head`/`tail` are always published with plain loads and
-  stores plus barriers.
+- **No exclusive accesses (`FBTRACE_NO_ATOMICS`).** The ring itself (in shared memory) is only ever
+  read and written with plain loads and stores plus barriers, in every build. By default the
+  library's own busy flag and skip counter, which live in its `.bss` with the rest of your data,
+  use `__atomic` exchange/add (LDREX/STREX on ARMv7). If that `.bss` sits in memory where exclusives
+  do not work (no global monitor, for example some uncached regions on a Cortex-R5) and trace
+  calls hang, build `fbtrace.c` with `-DFBTRACE_NO_ATOMICS`: those become plain volatile accesses,
+  which is valid when `lock` masks interrupts on one core.
 
 ## 1. Add it to the build
 

@@ -81,8 +81,8 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
   `func` is `__func__`. A decoder reads them from the ELF.
 - **arg**: an event argument, a `uint32_t`.
 - **count**: the number of records dropped since the previous `drop` record (or since the ring was
-  initialised). The ring's `dropped` field holds the running total, updated as each record is lost,
-  so it also counts drops that no later record has reported yet. Counts are records, not user
+  initialised). The ring's `dropped` field holds the running total, updated by the writer before it
+  releases the ring, so it also counts drops that no later record has reported yet. Counts are records, not user
   events: a lost `ctx` announcement and a record skipped by the busy flag (see below) each count
   as one.
 - **host_ns**, **text** (`hostmark`): written by the host-side drain, never by the target:
@@ -116,9 +116,12 @@ This is the byte format written by `fbtrace` (`fbtrace.h`, `fbtrace.c`) and read
   calls unlock. The lock serializes producers; an interrupt that was pending while masked is taken
   inside unlock and recorded normally. The busy flag only catches re-entry: a record made while it
   is held — by an instrumented `timestamp`/`context`/`context_name` hook, by an interrupt above
-  the lock's mask, or by a concurrent producer when there is no lock — is skipped, added to
-  `dropped` at once and reported in the next writer's `drop` record. Port hooks should not be
-  instrumented; if they are, their own enter/exit calls show up as drops rather than recursing.
+  the lock's mask, or by a concurrent producer when there is no lock — is skipped and counted
+  locally; the holder adds it to `dropped` before it releases the flag, and the next writer
+  reports it in its `drop` record. Port hooks should not be instrumented; if they are, their own
+  enter/exit calls show up as drops rather than recursing.
+- Ring memory is only accessed with plain 32-bit loads and stores (plus barriers), never with an
+  atomic read-modify-write; only the flag holder writes `dropped`.
 - The writer copies the frame bytes (wrapping at the end of `data`) and then publishes them with a
   release store to `head`. The reader loads `head` with acquire, copies `head - tail` bytes and
   publishes the new `tail` with release.

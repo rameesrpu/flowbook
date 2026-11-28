@@ -18,11 +18,12 @@
 #ifndef FBTRACE_READER_ONLY
 
 /*
- * Head/tail publication always uses plain-width __atomic loads/stores with
- * acquire/release (a normal LDR/STR plus a barrier on ARM). The read-modify-
- * write counters (busy, skipped, dropped) use __atomic exchange/add, which
- * compile to LDREX/STREX on ARMv7; FBTRACE_NO_ATOMICS turns them into plain
- * volatile accesses, valid when the port lock masks interrupts on one core.
+ * Ring memory (head, tail, dropped, generation) is only ever accessed with
+ * plain-width __atomic loads/stores (a normal LDR/STR plus a barrier on ARM),
+ * never with a read-modify-write. The local counters S.busy, S.skipped and
+ * S.probe use __atomic exchange/add, which compile to LDREX/STREX on ARMv7;
+ * FBTRACE_NO_ATOMICS turns those into plain volatile accesses, valid when the
+ * port lock masks interrupts on one core.
  */
 #ifdef FBTRACE_NO_ATOMICS
 FB_NOINST static uint32_t xchg_u32(uint32_t *p, uint32_t v) {
@@ -123,6 +124,25 @@ FB_NOINST static uint32_t frame_encode(const struct buf *p, uint8_t *out) {
 /* ---- ring ------------------------------------------------------------ */
 
 /*
+ * ring->dropped lives in shared memory, so it is never touched by an atomic
+ * read-modify-write (no LDREX/STREX there in any build): only the busy holder
+ * updates it, with a plain store.
+ */
+FB_NOINST static void add_dropped(struct fbtrace_ring *r, uint32_t n) {
+  __atomic_store_n(&r->dropped, __atomic_load_n(&r->dropped, __ATOMIC_RELAXED) + n,
+                   __ATOMIC_RELAXED);
+}
+
+/* Busy holder: moves skips (counted in local S.skipped) into pending and dropped. */
+FB_NOINST static void fold_skips(void) {
+  uint32_t n = XCHG(&S.skipped, 0u);
+  if (n) {
+    S.pending += n;
+    add_dropped(S.ring, n);
+  }
+}
+
+/*
  * Writes one frame (preceded by a pending drop frame, if any). Caller holds
  * the lock and the busy flag. Returns 1 if written, 0 if dropped. A tail that
  * is ahead of head (a reader wrote a stale value) counts as a full ring.
@@ -145,7 +165,7 @@ FB_NOINST static int ring_put(const struct buf *p, uint64_t t) {
   used = head - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
   if (used > r->size || flen + dlen > r->size - used) {
     S.pending++;
-    ADD(&r->dropped, 1u);
+    add_dropped(r, 1u);
     return 0;
   }
 
@@ -161,14 +181,13 @@ FB_NOINST static int ring_put(const struct buf *p, uint64_t t) {
  * Takes the port lock, then claims the busy flag. The lock serializes
  * producers (tasks, ISRs below the mask, threads); busy only catches
  * re-entry from a port hook that is instrumented anyway. Such a skip is
- * added to the ring's dropped total at once and reported in the next drop
- * record. Returns the port to pass to lib_leave, or 0 when the caller must
+ * counted in S.skipped; the busy holder adds it to the ring's dropped total
+ * before it releases busy, and the next drop record reports it. Returns the port to pass to lib_leave, or 0 when the caller must
  * not write.
  */
 FB_NOINST static const struct fbtrace_port *lib_enter(uint32_t *state) {
   const struct fbtrace_port *pt;
   struct fbtrace_ring *r = S.ring;
-  uint32_t n;
   if (!r) {
     if (LOAD(&S.busy)) ADD(&S.probe, 1u); /* fbtrace_init is probing the hooks */
     return 0;
@@ -177,7 +196,6 @@ FB_NOINST static const struct fbtrace_port *lib_enter(uint32_t *state) {
   *state = pt->lock ? pt->lock() : 0;
   if (XCHG(&S.busy, 1u)) {
     ADD(&S.skipped, 1u);
-    ADD(&r->dropped, 1u);
     if (pt->unlock) pt->unlock(*state);
     return 0;
   }
@@ -186,13 +204,16 @@ FB_NOINST static const struct fbtrace_port *lib_enter(uint32_t *state) {
     if (pt->unlock) pt->unlock(*state);
     return 0;
   }
-  n = XCHG(&S.skipped, 0u);
-  S.pending += n;
+  fold_skips();
   return pt;
 }
 
-/* Releases busy before unlock(): an interrupt taken inside unlock() is recorded. */
+/*
+ * Folds the skips made meanwhile into dropped, then releases busy before
+ * unlock(): an interrupt taken inside unlock() is recorded.
+ */
 FB_NOINST static void lib_leave(const struct fbtrace_port *pt, uint32_t state) {
+  fold_skips();
   CLEAR(&S.busy);
   if (pt->unlock) pt->unlock(state);
 }
@@ -342,6 +363,7 @@ FB_NOINST int fbtrace_init(void *mem, uint32_t mem_bytes, const struct fbtrace_p
   CLEAR(&S.skipped);
   S.ring = r;
   write_header(); /* still holding lock and busy, so the header is the first record */
+  fold_skips();
   CLEAR(&S.busy);
   if (port->unlock) port->unlock(st);
   return 0;

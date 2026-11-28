@@ -1,6 +1,7 @@
 /*
  * fbtrace: a tiny trace recorder for Flowbook. Writes capture format v1
- * (see FORMAT.md) into a single-producer ring in memory.
+ * (see FORMAT.md) into a ring in memory. Any number of producers (tasks,
+ * ISRs, threads) may record; the port lock serializes them.
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Ramees Puzakkal
