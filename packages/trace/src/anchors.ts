@@ -59,8 +59,10 @@ export function functionAnchors(
     if (fn.fileBase) cands = cands.filter((d) => baseName(d.file) === fn.fileBase);
     if (fn.isStatic) cands = cands.filter((d) => d.isStatic);
     else {
+      // A real ELF global (no fileBase) must have a global definition: never guess a static.
+      // With a fileBase (descriptor pseudo-functions from __FILE__) statics in that file count.
       const globals = cands.filter((d) => !d.isStatic);
-      if (globals.length > 0) cands = globals;
+      if (globals.length > 0 || !fn.fileBase) cands = globals;
     }
     if (cands.length === 0) return { status: 'missing' };
     if (cands.length === 1) {

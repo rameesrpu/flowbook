@@ -26,8 +26,8 @@ const MARK = 0x3010;
 const STR = 0x4000;
 
 /** Builder ELF32: functions a/b, descriptors at DESC (event) and MARK, build id "B1". */
-function testElf(buildId = 'B1'): Uint8Array {
-  const strings: string[] = ['ar_open, handle, st', 'src/x.c', 'a', buildId, 'phase'];
+function testElf(buildId = 'B1', file = 'src/x.c', func = 'a'): Uint8Array {
+  const strings: string[] = ['ar_open, handle, st', file, func, buildId, 'phase'];
   const offs: number[] = [];
   const bytes: number[] = [];
   for (const s of strings) {
@@ -139,6 +139,38 @@ describe('decode', () => {
         instances: [],
       }),
     ).toThrow('build id mismatch: capture B2, ELF B1');
+  });
+
+  it('matches a build id the device truncated to 40 bytes', () => {
+    const long = 'é'.repeat(15) + 'x'.repeat(20); // 50 UTF-8 bytes; the first 40 end in 'x'
+    const cut = new TextDecoder().decode(new TextEncoder().encode(long).subarray(0, 40));
+    const elf = testElf(long);
+    const ok = decode({ capture: cap(header(cut)), elf, anchorOf, instances: [] });
+    expect(ok.summary.buildId).toBe(long);
+    expect(() =>
+      decode({ capture: cap(header(cut.slice(0, -1) + 'y')), elf, anchorOf, instances: [] }),
+    ).toThrow(`build id mismatch: capture ${cut.slice(0, -1)}y, ELF ${long}`);
+    // The device cuts byte-wise, possibly inside a multi-byte character.
+    const split = 'x' + '😀'.repeat(10); // 41 bytes; byte 40 splits the last emoji
+    const splitCut = new TextDecoder().decode(new TextEncoder().encode(split).subarray(0, 40));
+    expect(
+      decode({ capture: cap(header(splitCut)), elf: testElf(split), anchorOf, instances: [] })
+        .summary.buildId,
+    ).toBe(split);
+  });
+
+  it('ignores inherited keys when matching instance args', () => {
+    const { events } = decode({
+      capture: cap(header(), encEvent(0, 1110n, DESC, [5, 0])),
+      elf: testElf(),
+      anchorOf,
+      instances: [
+        { kind: 'instance', event: 'ar_open', arg: 'toString' },
+        { kind: 'instance', event: 'ar_open', arg: '__proto__' },
+      ],
+    });
+    expect(events[0]!.instance).toBeUndefined();
+    expect(Object.getPrototypeOf(events[0]!.args)).toBe(Object.prototype);
   });
 
   it('rejects a capture without header and an ELF without build id', () => {
@@ -300,7 +332,39 @@ describe('functionAnchors', () => {
       files: ['src/one.c', 'src/two.c'],
     });
     expect(anchorOf(fn('M', false))).toEqual({ status: 'missing' });
+    // A real ELF global (no fileBase) never anchors to a same-named static by guess.
+    expect(anchorOf(fn('helper', false))).toEqual({ status: 'missing' });
+    // With a file base (descriptor __FILE__), a static definition in that file is accepted.
+    expect(anchorOf(fn('helper', false, 'two.c'))).toEqual({
+      status: 'ok',
+      anchor: { file: 'src/two.c', symbol: 'helper' },
+    });
     expect(anchorOf(fn('nope', false))).toEqual({ status: 'missing' });
+  });
+});
+
+describe('decode with functionAnchors', () => {
+  it('anchors events and marks through the descriptor file base', async () => {
+    const resolver = await Resolver.create();
+    const root = mkdtempSync(join(tmpdir(), 'fbtrace-desc-'));
+    try {
+      mkdirSync(join(root, 'src'));
+      writeFileSync(join(root, 'src/one.c'), 'static int helper(void) { return 1; }\n');
+      writeFileSync(join(root, 'src/two.c'), 'static int helper(void) { return 2; }\n');
+      const { events, summary } = decode({
+        capture: cap(header(), encEvent(0, 1100n, DESC, [1, 2]), encMark(0, 1110n, MARK)),
+        elf: testElf('B1', '/build/abs/src/two.c', 'helper'),
+        anchorOf: functionAnchors(resolver, root, ['src/one.c', 'src/two.c']),
+        instances: [],
+      });
+      for (const e of events) {
+        expect(e).toMatchObject({ fn: 'helper', anchor: { file: 'src/two.c', symbol: 'helper' } });
+      }
+      expect(summary.unresolved).toEqual([]);
+      expect(summary.ambiguous).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

@@ -59,6 +59,8 @@ interface Descriptor {
 
 const CTX_ISR = 254;
 const CTX_OTHER = 255;
+/** fbtrace.c BUILD_ID_MAX: the header carries at most this many bytes of the id. */
+const BUILD_ID_MAX = 40;
 
 const hex = (n: number): string => `0x${n.toString(16)}`;
 const baseName = (p: string): string =>
@@ -100,6 +102,10 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
   const idAddr = elf.symbolAddr('fbtrace_build_id');
   if (idAddr === undefined) throw new Error('ELF has no fbtrace_build_id symbol');
   const elfId = elf.readCString(idAddr) ?? '';
+  // The device truncates the id byte-wise to BUILD_ID_MAX bytes; compare like-for-like.
+  const elfIdOnDevice = new TextDecoder().decode(
+    new TextEncoder().encode(elfId).subarray(0, BUILD_ID_MAX),
+  );
 
   const parsed = parseCapture(input.capture);
   const headers = parsed.records.filter(
@@ -108,7 +114,7 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
   const first = headers[0];
   if (!first) throw new Error('capture has no header');
   for (const h of headers) {
-    if (h.buildId !== elfId)
+    if (h.buildId !== elfIdOnDevice)
       throw new Error(`build id mismatch: capture ${h.buildId}, ELF ${elfId}`);
   }
 
@@ -221,13 +227,11 @@ export function decode(input: DecodeInput): { events: TraceEvent[]; summary: Dec
         const e: TraceEvent = { kind: r.kind, us: toUs(r.t), ctx: ctxName(r.ctx) };
         e.event = d ? d.name : `desc@${hex(r.desc)}`;
         if (r.kind === 'event') {
-          const args: Record<string, number> = {};
-          r.args.forEach((v, i) => {
-            args[d?.argNames[i] || `a${i}`] = v;
-          });
-          e.args = args;
-          const inst = input.instances.find((x) => x.event === e.event && x.arg in args);
-          if (inst) e.instance = args[inst.arg];
+          const args = new Map<string, number>();
+          r.args.forEach((v, i) => args.set(d?.argNames[i] || `a${i}`, v));
+          e.args = Object.fromEntries(args);
+          const inst = input.instances.find((x) => x.event === e.event && args.has(x.arg));
+          if (inst) e.instance = args.get(inst.arg);
         }
         emit(d ? withFn(e, descFn(d)) : e);
         break;
