@@ -1,7 +1,7 @@
 # Design 3 — Code intelligence for agents (umbrella)
 
-Date: 2026-11-28. Status: umbrella design from a brainstorm with the user; **waiting for the
-user's approval**. Each piece below gets its own design (brainstorm → design → plan → build)
+Date: 2026-11-28. Status: umbrella design from a brainstorm with the user; **approved by the
+user** (2026-11-28). Each piece below gets its own design (brainstorm → design → plan → build)
 before it is built. This document fixes the direction, the shape of the data and the order.
 
 ## Intent

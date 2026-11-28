@@ -12,12 +12,13 @@ How to use it:
   **waiting on the user**.
 - Keep entries one or two lines. Detail belongs in the design doc, the plan or the commit.
 
-## Current state (2026-11-21, end of session 3)
+## Current state (2026-11-28, session 4)
 
-- Design 2 (state machines) built on `design-2-state-machines` (CLI + editor lenses; webview
-  diagram is backlog G1), merged into `main` and pushed to `origin` (2026-11-22). Merged branches deleted (local and remote).
-  CI sequence green (324 tests, e2e lens smoke test passes).
-- Next: design 3 (walkthrough mode) or Track G follow-ups.
+- Direction changed: Flowbook's main purpose is code intelligence for agents. Umbrella design
+  `docs/superpowers/specs/2026-11-28-code-intelligence-design.md` approved by the user, on branch
+  `design-3-code-intelligence` (not pushed). Pieces P1–P7 in the roadmap.
+- Next: brainstorm P1 (trace library and capture format) → P1 design → P1 plan.
+- Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
 
@@ -155,3 +156,20 @@ Open points:
 - [x] Diagram view: not in the first cut (user, 2026-11-21) → backlog G1.
 - [x] Guards: kept as display-only source text.
 - [ ] Track G follow-ups (G2 sibling-branch triggers, G3 small items).
+
+## Design 3 — Code intelligence for agents (umbrella approved)
+
+Design `docs/superpowers/specs/2026-11-28-code-intelligence-design.md`. Approach C: git for
+knowledge, rebuildable SQLite index for evidence. Seven cross-piece calls listed in the design
+(capture store outside git, synthetic fixture, instance key, trace macros ignored by
+fingerprints, benchmark checkpoint after P3, Linux only, full suite before P5).
+
+Rulings:
+
+1. Plans are written one piece at a time by the coordinator, not all up front and not by
+   subagents (later pieces depend on earlier results). Cost: slower start on P4–P7.
+
+Open points:
+
+- [ ] P1 brainstorm: instrumentation method, compiler support, UART throughput, per-test cuts.
+- [ ] Consider a first cut of P6 (MCP + clangd over existing knowledge) in parallel after P1's design.
