@@ -31,7 +31,7 @@ How to use it:
       `ccr-576e715a-wiy3tf` are kept; delete them when the user says so.
 - [x] Push `main` (design 2 merge) to `origin`; merged branches deleted (user, 2026-11-22).
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
-- [ ] Push `design-3-code-intelligence` and merge into `main` (P1 done; waits for the user).
+- [x] Push `design-3-code-intelligence` and merge into `main` (user, 2026-11-28; `d47e1b9`).
 - [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
       without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
 - [ ] Publishing name (npm `flowbook` / `flowbook-cli` are taken) — only needed before release.
