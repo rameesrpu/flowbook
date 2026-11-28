@@ -194,27 +194,45 @@ export class TraceIndex {
     return r === undefined ? undefined : TraceIndex.toRun(r);
   }
 
+  /** All events of a run, in order. Materializes the run: use `eventsIter` for big runs. */
   events(run: string): TraceEvent[] {
+    return [...this.eventsIter(run)];
+  }
+
+  /** Sorted source files of the anchored functions a run's events refer to (one SQL query). */
+  anchoredFiles(run: string): string[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT f.file AS file FROM events e JOIN functions f ON f.id = e.fn_id WHERE e.run = ? AND f.file != '' ORDER BY f.file",
+      )
+      .all(run) as Row[];
+    return rows.map((r) => r.file as string);
+  }
+
+  /** Streams the events of a run, in order, one row at a time. */
+  *eventsIter(run: string): IterableIterator<TraceEvent> {
     const rows = this.db
       .prepare(
         'SELECT e.*, f.name AS fn_name, f.file AS fn_file, f.symbol AS fn_symbol FROM events e LEFT JOIN functions f ON f.id = e.fn_id WHERE e.run = ? ORDER BY e.seq',
       )
-      .all(run) as Row[];
-    return rows.map((r) => {
-      const e: TraceEvent = { kind: r.kind as TraceEvent['kind'] };
-      if (r.us !== null) e.us = r.us as number;
-      if (r.ctx !== null) e.ctx = r.ctx as string;
-      if (r.depth !== null) e.depth = Number(r.depth);
-      if (r.fn_name !== null) e.fn = r.fn_name as string;
-      if (r.fn_file) e.anchor = { file: r.fn_file as string, symbol: r.fn_symbol as string };
-      if (r.event !== null) e.event = r.event as string;
-      if (r.args !== null) e.args = JSON.parse(r.args as string) as Record<string, number>;
-      if (r.instance !== null) e.instance = Number(r.instance);
-      if (r.count !== null) e.count = Number(r.count);
-      if (r.host_ns !== null) e.hostNs = r.host_ns as string;
-      if (r.text !== null) e.text = r.text as string;
-      return e;
-    });
+      .iterate(run) as IterableIterator<Row>;
+    for (const r of rows) yield TraceIndex.toEvent(r);
+  }
+
+  private static toEvent(r: Row): TraceEvent {
+    const e: TraceEvent = { kind: r.kind as TraceEvent['kind'] };
+    if (r.us !== null) e.us = r.us as number;
+    if (r.ctx !== null) e.ctx = r.ctx as string;
+    if (r.depth !== null) e.depth = Number(r.depth);
+    if (r.fn_name !== null) e.fn = r.fn_name as string;
+    if (r.fn_file) e.anchor = { file: r.fn_file as string, symbol: r.fn_symbol as string };
+    if (r.event !== null) e.event = r.event as string;
+    if (r.args !== null) e.args = JSON.parse(r.args as string) as Record<string, number>;
+    if (r.instance !== null) e.instance = Number(r.instance);
+    if (r.count !== null) e.count = Number(r.count);
+    if (r.host_ns !== null) e.hostNs = r.host_ns as string;
+    if (r.text !== null) e.text = r.text as string;
+    return e;
   }
 
   close(): void {

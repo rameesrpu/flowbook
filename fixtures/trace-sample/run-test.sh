@@ -61,9 +61,9 @@ done
 dir=$store/runs/$run
 mkdir "$dir"
 
-# Ring: at least 1 MiB and 512 bytes per request, rounded up to a power of two.
+# Ring: at least 1 MiB and 1024 bytes per request (holds the whole run), rounded up to a power of two.
 ring=1048576
-while [ "$ring" -lt $((n * 512)) ]; do ring=$((ring * 2)); done
+while [ "$ring" -lt $((n * 1024)) ]; do ring=$((ring * 2)); done
 
 if "$bin" "$dir/capture.fbt" "$ring" 0 "$n" >&2; then verdict=pass; else verdict=fail; fi
 

@@ -212,7 +212,7 @@ export function traceShow(
   try {
     if (!ensureRun(ctx, index, store, run)) return 1;
     const instances = ws.config.instances ?? [];
-    const all = summarizeRun(index.events(run), { instances, maxDepth: opts.depth });
+    const all = summarizeRun(index.eventsIter(run), { instances, maxDepth: opts.depth });
     const tasks = opts.ctx === undefined ? all : all.filter((t) => t.ctx === opts.ctx);
     if (opts.ctx !== undefined && tasks.length === 0) {
       ctx.io.err(
@@ -319,16 +319,17 @@ function promoteRow(
 ): number {
   const instances: InstanceRecord[] = ws.config.instances ?? [];
   const maxSteps = opts.maxSteps ?? DEFAULT_MAX_STEPS;
-  const events = index.events(row.run);
   const s = row.summary;
 
-  const files = [...new Set(events.flatMap((e) => (e.anchor ? [e.anchor.file] : [])))].sort();
-  const { sources, problems } = sourcesAtRun(ctx.root, files, row.commits);
+  // Refusals come from the run row, its summary and the anchored files (one query), before any
+  // event is read; the events are then streamed, never held in memory as a whole.
   const reasons: { code: Forced; text: string }[] = [];
   if (row.verdict !== 'pass') reasons.push({ code: 'verdict', text: `verdict ${row.verdict}` });
   if (s.drops > 0) reasons.push({ code: 'drops', text: `drops ${s.drops}` });
   if (s.corrupt > 0) reasons.push({ code: 'corrupt', text: `corrupt ${s.corrupt}` });
   if (row.dirty) reasons.push({ code: 'dirty', text: 'dirty build' });
+  const files = index.anchoredFiles(row.run);
+  const { sources, problems } = sourcesAtRun(ctx.root, files, row.commits);
   if (problems.length) reasons.push({ code: 'commit', text: `commit (${problems.join('; ')})` });
   if (reasons.length && !opts.force) {
     ctx.io.err(
@@ -351,7 +352,10 @@ function promoteRow(
     }
   }
 
-  const { tasks, cutDepth } = summarizeWithBudget(events, { instances, maxSteps });
+  const { tasks, cutDepth } = summarizeWithBudget(() => index.eventsIter(row.run), {
+    instances,
+    maxSteps,
+  });
   const reference: ReferenceRecord = {
     kind: 'reference',
     test: row.test,

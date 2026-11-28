@@ -6,6 +6,7 @@ import {
   countSteps,
   refSlug,
   renderText,
+  setFoldThreshold,
   signalLabel,
   summarizeRun,
   summarizeWithBudget,
@@ -358,6 +359,127 @@ describe('summarizeRun', () => {
     const tasks = summarizeRun(appRun(), { instances });
     // app_task, app_kind, req_post, stack_post, mbox_post
     expect(countSteps(tasks)).toBe(5);
+  });
+});
+
+/** Seeded generator of repetitive runs: patterns with rare changes, signals, open roots. */
+function randomRun(seed: number): TraceEvent[] {
+  let state = seed >>> 0;
+  const r = (): number => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const pick = <T>(a: T[]): T => a[Math.floor(r() * a.length)]!;
+  const out: TraceEvent[] = [];
+  let us = 0;
+  const signals = seed % 2 ? 0.2 : 0;
+  const noise = seed % 3 ? 0.05 : 0.002;
+  const anchorOf = (f: string, file = 'a.c'): FnAnchor => ({ file, symbol: f });
+  const body = (ctx: string, depth: number, reps: number): void => {
+    const pat = Array.from({ length: 1 + Math.floor(r() * 4) }, () => pick(['a', 'b', 'c', 'x']));
+    for (let k = 0; k < reps; k++) {
+      for (const f0 of pat) {
+        if (r() < signals) {
+          out.push({
+            kind: 'event',
+            us: us++,
+            ctx,
+            event: pick(['ev', 'req']),
+            args: { id: k % 9 },
+          });
+          continue;
+        }
+        if (r() < 0.02) out.push({ kind: 'mark', us: us++, ctx, event: 'm' });
+        const f = r() < noise ? pick(['a', 'b', 'y']) : f0;
+        const anchor = anchorOf(f, r() < 0.05 ? 'b.c' : 'a.c');
+        out.push({ kind: 'enter', us: us++, ctx, depth, fn: f, anchor });
+        if (depth < 4 && r() < 0.3) body(ctx, depth + 1, 3);
+        if (r() < 0.01) out.push({ kind: 'exit', us: us++, ctx, depth, fn: 'ghost' });
+        out.push({ kind: 'exit', us: us++, ctx, depth, fn: f, anchor });
+      }
+    }
+  };
+  for (const ctx of ['t1', 't2', 'isr']) {
+    if (r() < 0.6) {
+      out.push({ kind: 'enter', us: us++, ctx, depth: 1, fn: 'root', anchor: anchorOf('root') });
+      body(ctx, 2, 80 + Math.floor(r() * 80));
+      if (r() < 0.3) {
+        out.push({ kind: 'exit', us: us++, ctx, depth: 1, fn: 'root', anchor: anchorOf('root') });
+      }
+    } else body(ctx, 1, 60);
+  }
+  return out;
+}
+
+/** Folds with the given threshold (Infinity = fold each list once, at its end). */
+function withThreshold<T>(n: number, f: () => T): T {
+  const before = setFoldThreshold(n);
+  try {
+    return f();
+  } finally {
+    setFoldThreshold(before);
+  }
+}
+
+describe('streaming', () => {
+  it('folds a long open-ended task the same as before', () => {
+    const events: TraceEvent[] = [enter('app', 'app_task', 1)];
+    for (let i = 1; i <= 10000; i++) {
+      events.push(...call('app', 'app_kind', 2));
+      events.push(event('app', 'req_post', { id: i, kind: i % 3 }));
+      events.push(...call('app', 'stack_post', 2, [call('app', 'mbox_post', 3)]));
+    }
+    const tasks = summarizeRun(events, { instances });
+    expect(renderText(tasks, { instances })).toEqual([
+      'task app',
+      '  app_task (open at end)',
+      '    ×10000',
+      '      app_kind',
+      '      req_post id 1–10000 (10000 instances), kind∈{0,1,2}',
+      '      stack_post',
+      '        mbox_post',
+    ]);
+    const atEnd = withThreshold(Infinity, () => summarizeRun(events, { instances }));
+    expect(JSON.stringify(tasks)).toBe(JSON.stringify(atEnd));
+  });
+
+  it('incremental folding gives the same trees as folding at the end', () => {
+    for (let seed = 1; seed <= 20; seed++) {
+      const events = randomRun(seed);
+      for (const maxDepth of [undefined, 2, 0]) {
+        const want = JSON.stringify(
+          withThreshold(Infinity, () => summarizeRun(events, { instances: [], maxDepth })),
+        );
+        for (const th of [1, 5, 32]) {
+          const got = withThreshold(th, () => summarizeRun(events, { instances: [], maxDepth }));
+          expect(JSON.stringify(got), `seed ${seed} maxDepth ${maxDepth} threshold ${th}`).toBe(
+            want,
+          );
+        }
+      }
+    }
+  });
+
+  it('reads one-shot iterators once and factories once per pass', () => {
+    const events = call('t', 'a', 1, [
+      call('t', 'b', 2, [call('t', 'c', 3, [event('t', 'deep', { v: 7 })]), call('t', 'd', 3)]),
+    ]);
+    function* gen(): Generator<TraceEvent> {
+      yield* events;
+    }
+    expect(renderText(summarizeRun(gen(), { instances: [] }), { instances: [] })).toEqual(
+      renderText(summarizeRun(events, { instances: [] }), { instances: [] }),
+    );
+    let passes = 0;
+    const factory = (): Iterable<TraceEvent> => {
+      passes++;
+      return gen();
+    };
+    const viaFactory = summarizeWithBudget(factory, { instances: [], maxSteps: 4 });
+    expect(viaFactory.cutDepth).toBe(2);
+    expect(passes).toBe(2);
+    expect(() => summarizeWithBudget(gen(), { instances: [], maxSteps: 4 })).toThrow(/factory/);
+    expect(summarizeWithBudget(gen(), { instances: [], maxSteps: 5 }).cutDepth).toBeUndefined();
   });
 });
 

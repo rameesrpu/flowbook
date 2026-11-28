@@ -63,6 +63,13 @@ describe('TraceIndex', () => {
     const ix = TraceIndex.open(root);
     ix.importRun(manifest('r1'), 'h1', '/d/r1', summary, events);
     expect(ix.events('r1')).toEqual(events);
+    const it = ix.eventsIter('r1');
+    expect(it.next().value).toEqual(events[0]);
+    expect([...it]).toEqual(events.slice(1));
+    expect([...ix.eventsIter('nope')]).toEqual([]);
+    expect(ix.anchoredFiles('r1')).toEqual(
+      [...new Set(events.flatMap((e) => (e.anchor ? [e.anchor.file] : [])))].sort(),
+    );
     expect(ix.manifestHash('r1')).toBe('h1');
     expect(ix.manifestHash('nope')).toBeUndefined();
     const row = ix.run('r1')!;

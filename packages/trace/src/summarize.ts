@@ -72,12 +72,14 @@ interface Frame {
   key: string;
   /** Absent for a call cut by maxDepth. */
   item?: CallItem;
+  /** Folds the call's children as they complete. */
+  folder?: Folder;
 }
 
 interface TaskState {
   ctx: string;
   firstUs: number;
-  items: Item[];
+  folder: Folder;
   stack: Frame[];
   /** Calls cut by maxDepth with no kept caller (only at maxDepth 0). */
   cutCalls: number;
@@ -89,21 +91,43 @@ function fnOf(e: TraceEvent): FnRef {
   return fn;
 }
 
+/**
+ * One pass over the events. A call is added to its caller's list when it is complete (at its
+ * exit, or at the end of the capture), with its children already folded, so the open lists
+ * (task level, calls open at the end) only ever hold finished items and fold as they grow.
+ */
 function buildTrees(
-  events: TraceEvent[],
+  events: Iterable<TraceEvent>,
   maxDepth: number | undefined,
 ): { tasks: TaskTree[]; deepest: number } {
   const tasks = new Map<string, TaskState>();
   let deepest = 0;
+  /** The folder of the innermost kept frame below `top` (exclusive), or the task's. */
+  const parentFolder = (t: TaskState, top: number): Folder => {
+    for (let i = top - 1; i >= 0; i--) if (t.stack[i]!.folder) return t.stack[i]!.folder!;
+    return t.folder;
+  };
+  /** Pops frames down to (and including) index `to`, innermost first. */
+  const close = (t: TaskState, to: number, openAtEnd: boolean): void => {
+    for (let i = t.stack.length - 1; i >= to; i--) {
+      const f = t.stack[i]!;
+      if (f.item && f.folder) {
+        if (openAtEnd) f.item.openAtEnd = true;
+        f.item.children = f.folder.finish();
+        parentFolder(t, i).push(f.item);
+      }
+    }
+    t.stack.length = to;
+  };
   for (const e of events) {
     if (e.kind === 'drop' || e.kind === 'hostmark' || e.ctx === undefined) continue;
     let t = tasks.get(e.ctx);
     if (!t) {
-      t = { ctx: e.ctx, firstUs: e.us ?? 0, items: [], stack: [], cutCalls: 0 };
+      t = { ctx: e.ctx, firstUs: e.us ?? 0, folder: new Folder(), stack: [], cutCalls: 0 };
       tasks.set(e.ctx, t);
     }
-    const kept = (): CallItem | undefined => {
-      for (let i = t.stack.length - 1; i >= 0; i--) if (t.stack[i]!.item) return t.stack[i]!.item;
+    const kept = (): Frame | undefined => {
+      for (let i = t.stack.length - 1; i >= 0; i--) if (t.stack[i]!.item) return t.stack[i];
       return undefined;
     };
     if (e.kind === 'enter') {
@@ -111,20 +135,19 @@ function buildTrees(
       const depth = e.depth ?? t.stack.length + 1;
       deepest = Math.max(deepest, depth);
       if (maxDepth !== undefined && depth > maxDepth) {
-        const anc = kept();
+        const anc = kept()?.item;
         if (anc) anc.cutCalls = (anc.cutCalls ?? 0) + 1;
         else t.cutCalls++;
         t.stack.push({ key: fnKey(fn) });
         continue;
       }
       const item: CallItem = { type: 'call', fn, children: [] };
-      (kept()?.children ?? t.items).push(item);
-      t.stack.push({ key: fnKey(fn), item });
+      t.stack.push({ key: fnKey(fn), item, folder: new Folder() });
     } else if (e.kind === 'exit') {
       const key = fnKey(fnOf(e));
       for (let i = t.stack.length - 1; i >= 0; i--) {
         if (t.stack[i]!.key === key) {
-          t.stack.length = i;
+          close(t, i, false);
           break;
         }
       }
@@ -139,14 +162,14 @@ function buildTrees(
         argNames,
         values: argNames.map((a) => [args[a]!]),
       };
-      if (anc) sig.fn = anc.fn;
-      (anc?.children ?? t.items).push(sig);
+      if (anc) sig.fn = anc.item!.fn;
+      (anc?.folder ?? t.folder).push(sig);
     }
   }
   const out: TaskTree[] = [];
   for (const t of tasks.values()) {
-    for (const f of t.stack) if (f.item) f.item.openAtEnd = true;
-    const tree: TaskTree = { ctx: t.ctx, firstUs: t.firstUs, items: t.items };
+    close(t, 0, true);
+    const tree: TaskTree = { ctx: t.ctx, firstUs: t.firstUs, items: t.folder.finish() };
     if (t.cutCalls > 0) tree.cutCalls = t.cutCalls;
     out.push(tree);
   }
@@ -155,7 +178,6 @@ function buildTrees(
   );
   return { tasks: out, deepest };
 }
-
 // ---------------------------------------------------------------------------------------------
 // Shapes and folding
 
@@ -338,32 +360,306 @@ function foldLevel(list: Item[]): Item[] {
   return variants(tandem(list));
 }
 
-function foldList(list: Item[]): Item[] {
-  return foldLevel(
-    list.map((item) =>
-      item.type === 'call' ? { ...item, children: foldList(item.children) } : item,
-    ),
-  );
+/** Unfolded items an open list may hold before it is folded incrementally. */
+let foldThreshold = 256;
+
+/** @internal Tests only: lower the threshold to exercise the incremental path. */
+export function setFoldThreshold(n: number): number {
+  const before = foldThreshold;
+  foldThreshold = n;
+  return before;
+}
+
+/** The variants pass over a stream of tandem output; same result as `variants` on the list. */
+class VariantsStage {
+  readonly out: Item[] = [];
+  private key: string | undefined;
+  private fn: FnRef | undefined;
+  /** The run so far while it has one shape (kept as is unless a second shape turns up). */
+  private items: Item[] = [];
+  private units: FnUnit[] = [];
+  /** Set once the run has two shapes: it becomes a variants item. */
+  private acc:
+    | {
+        count: number;
+        entries: { count: number; item: Item }[];
+        byShape: Map<number, { count: number; item: Item }>;
+      }
+    | undefined;
+
+  push(item: Item): void {
+    const u = unitOf(item);
+    if (u && this.key !== undefined && u.key === this.key) {
+      this.add(u, item);
+      return;
+    }
+    this.flush();
+    if (u) {
+      this.key = u.key;
+      this.fn = u.call.fn;
+      this.add(u, item);
+    } else this.out.push(item);
+  }
+
+  private add(u: FnUnit, item: Item): void {
+    if (this.acc) {
+      this.accumulate(u);
+      return;
+    }
+    this.units.push(u);
+    this.items.push(item);
+    if (shape(u.call) !== shape(this.units[0]!.call)) {
+      this.acc = { count: 0, entries: [], byShape: new Map() };
+      for (const r of this.units) this.accumulate(r);
+      this.units = [];
+      this.items = [];
+    }
+  }
+
+  private accumulate(r: FnUnit): void {
+    const acc = this.acc!;
+    acc.count += r.count;
+    const s = shape(r.call);
+    const have = acc.byShape.get(s);
+    if (have) {
+      have.count += r.count;
+      merge(have.item, r.call);
+    } else {
+      const entry = { count: r.count, item: clone(r.call) };
+      acc.byShape.set(s, entry);
+      acc.entries.push(entry);
+    }
+  }
+
+  flush(): void {
+    if (this.acc) {
+      this.out.push({
+        type: 'variants',
+        fn: this.fn!,
+        count: this.acc.count,
+        variants: this.acc.entries,
+      });
+    } else this.out.push(...this.items);
+    this.key = undefined;
+    this.fn = undefined;
+    this.items = [];
+    this.units = [];
+    this.acc = undefined;
+  }
+}
+
+/** A repeat found at the start of `pending` whose extent is not known yet. */
+interface OpenRepeat {
+  shapes: number[];
+  /** First repetition (cloned) with the values of every complete repetition merged in. */
+  body: Item[];
+  count: number;
+}
+
+/**
+ * Folds a list as it grows; `finish()` returns exactly `foldLevel(<all pushed items>)`.
+ * Tandem decisions are made only when no later item can change them: at a position where
+ * every period's repeat has ended on a mismatch. A repeat that runs to the end of the data and
+ * can no longer lose (the smallest such period, clearly ahead of every ended one) is kept as
+ * an open repeat: its body absorbs further repetitions, so `×k[body]` + body → `×(k+1)`.
+ */
+class Folder {
+  private pending: Item[] = [];
+  private repeat: OpenRepeat | undefined;
+  private readonly stage = new VariantsStage();
+  private next = foldThreshold;
+
+  push(item: Item): void {
+    this.pending.push(item);
+    if (this.pending.length > this.next) {
+      this.step();
+      this.next = Math.max(foldThreshold, this.pending.length * 2);
+    }
+  }
+
+  finish(): Item[] {
+    this.extendRepeat(true);
+    for (const item of tandem(this.pending)) this.stage.push(item);
+    this.pending = [];
+    this.stage.flush();
+    return this.stage.out;
+  }
+
+  private emitRepeat(): void {
+    const r = this.repeat!;
+    this.stage.push({ type: 'loop', count: r.count, body: foldLevel(r.body) });
+    this.repeat = undefined;
+  }
+
+  /** Feeds `pending` to the open repeat; closes it on a mismatch (or at the end). */
+  private extendRepeat(atEnd: boolean): void {
+    const r = this.repeat;
+    if (!r) return;
+    const p = r.shapes.length;
+    const list = this.pending;
+    let i = 0;
+    for (;;) {
+      let matched = 0;
+      while (
+        matched < p &&
+        i + matched < list.length &&
+        shape(list[i + matched]!) === r.shapes[matched]
+      ) {
+        matched++;
+      }
+      if (matched === p) {
+        r.body.forEach((b, j) => merge(b, list[i + j]!));
+        r.count++;
+        i += p;
+        continue;
+      }
+      if (i + matched >= list.length && !atEnd) break; // a partial repetition: wait for more
+      this.emitRepeat();
+      break;
+    }
+    this.pending = list.slice(i);
+  }
+
+  private step(): void {
+    this.extendRepeat(false);
+    if (this.repeat) return;
+    const list = this.pending;
+    const sh = list.map(shape);
+    const out: Item[] = [];
+    let i = 0;
+    while (i < list.length) {
+      let bestP = 0;
+      let bestK = 0;
+      let open = false;
+      const reach: { p: number; k: number }[] = [];
+      for (let p = 1; p <= MAX_PERIOD; p++) {
+        if (i + p > list.length) {
+          open = true;
+          continue;
+        }
+        let k = 1;
+        let ended = false;
+        for (;;) {
+          const start = i + k * p;
+          if (start + p > list.length) break;
+          let same = true;
+          for (let j = 0; j < p && same; j++) same = sh[start + j] === sh[i + j];
+          if (!same) {
+            ended = true;
+            break;
+          }
+          k++;
+        }
+        if (!ended) {
+          // A partial repetition at the end may still mismatch; if not, the repeat may grow.
+          let partial = true;
+          const start = i + k * p;
+          for (let j = 0; start + j < list.length && partial; j++)
+            partial = sh[start + j] === sh[i + j];
+          if (partial) {
+            open = true;
+            reach.push({ p, k });
+          } else ended = true;
+        }
+        if (k >= 2 && p * k > bestP * bestK) {
+          bestP = p;
+          bestK = k;
+        }
+      }
+      if (open) {
+        // Undecided. Keep a repeat that runs to the end and can no longer lose.
+        const r0 = reach[0];
+        if (
+          r0 &&
+          r0.k >= 2 &&
+          list.length - i >= 4 * MAX_PERIOD &&
+          reach.every((r) => r.p % r0.p === 0) &&
+          bestP === r0.p
+        ) {
+          let lead = true;
+          for (let p = 1; p <= MAX_PERIOD && lead; p++) {
+            if (reach.some((r) => r.p === p)) continue;
+            lead = this.endedProduct(sh, i, p) < r0.p * r0.k;
+          }
+          if (lead) {
+            for (const item of out) this.stage.push(item);
+            const body = list.slice(i, i + r0.p).map(clone);
+            for (let r = 1; r < r0.k; r++)
+              body.forEach((b, j) => merge(b, list[i + r * r0.p + j]!));
+            this.repeat = { shapes: sh.slice(i, i + r0.p), body, count: r0.k };
+            this.pending = list.slice(i + r0.p * r0.k);
+            this.extendRepeat(false);
+            return;
+          }
+        }
+        break;
+      }
+      if (bestK >= 2) {
+        const body = list.slice(i, i + bestP).map(clone);
+        for (let r = 1; r < bestK; r++) body.forEach((b, j) => merge(b, list[i + r * bestP + j]!));
+        out.push({ type: 'loop', count: bestK, body: foldLevel(body) });
+        i += bestP * bestK;
+      } else {
+        out.push(list[i]!);
+        i++;
+      }
+    }
+    for (const item of out) this.stage.push(item);
+    this.pending = list.slice(i);
+  }
+
+  /** p·k of the (ended) repeat of period `p` at `i`, or 0 when it has fewer than 2 repetitions. */
+  private endedProduct(sh: number[], i: number, p: number): number {
+    let k = 1;
+    for (;;) {
+      const start = i + k * p;
+      if (start + p > sh.length) break;
+      let same = true;
+      for (let j = 0; j < p && same; j++) same = sh[start + j] === sh[i + j];
+      if (!same) break;
+      k++;
+    }
+    return k >= 2 ? p * k : 0;
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Public API
 
+/**
+ * Events of one run: an iterable (an array, or anything iterated once), or a factory giving a
+ * fresh pass each time it is called. `summarizeWithBudget` may need several passes, so give it
+ * an array or a factory when the events come from a one-shot iterator (a database cursor).
+ */
+export type EventSource = Iterable<TraceEvent> | (() => Iterable<TraceEvent>);
+
+function passes(events: EventSource): () => Iterable<TraceEvent> {
+  if (typeof events === 'function') return events;
+  let used = false;
+  return () => {
+    const it = events[Symbol.iterator]();
+    const oneShot = (it as unknown) === events;
+    if (oneShot && used)
+      throw new Error('a one-shot event iterator cannot be read twice; pass a factory');
+    used = true;
+    return { [Symbol.iterator]: () => it };
+  };
+}
+
 export function summarizeRun(
-  events: TraceEvent[],
+  events: EventSource,
   opts: { instances: InstanceRecord[]; maxDepth?: number },
 ): TaskTree[] {
-  return summarize(events, opts.maxDepth).tasks;
+  return summarize(passes(events)(), opts.maxDepth).tasks;
 }
 
 function summarize(
-  events: TraceEvent[],
+  events: Iterable<TraceEvent>,
   maxDepth: number | undefined,
 ): { tasks: TaskTree[]; deepest: number } {
   shapeIds = new Map();
   shapes = new WeakMap();
-  const { tasks, deepest } = buildTrees(events, maxDepth);
-  return { tasks: tasks.map((t) => ({ ...t, items: foldList(t.items) })), deepest };
+  return buildTrees(events, maxDepth);
 }
 
 function itemSteps(item: Item): number {
@@ -387,14 +683,15 @@ export function countSteps(tasks: TaskTree[]): number {
 }
 
 export function summarizeWithBudget(
-  events: TraceEvent[],
+  events: EventSource,
   opts: { instances: InstanceRecord[]; maxSteps: number },
 ): { tasks: TaskTree[]; cutDepth?: number } {
-  const { tasks: full, deepest } = summarize(events, undefined);
+  const pass = passes(events);
+  const { tasks: full, deepest } = summarize(pass(), undefined);
   if (countSteps(full) <= opts.maxSteps) return { tasks: full };
   if (deepest === 0) return { tasks: full };
   for (let d = deepest - 1; ; d--) {
-    const tasks = summarizeRun(events, { instances: opts.instances, maxDepth: d });
+    const { tasks } = summarize(pass(), d);
     if (d <= 0 || countSteps(tasks) <= opts.maxSteps) return { tasks, cutDepth: Math.max(d, 0) };
   }
 }
