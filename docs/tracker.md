@@ -19,7 +19,10 @@ How to use it:
   `packages/trace` (ELF reader, capture parser, decode), `flowbook trace decode`,
   `fixtures/trace-sample` with end-to-end tests in CI. Final review on Fable; its fix wave and one
   follow-up round are in. Full CI sequence green.
-- Next: the hardware check with the user (see Design 3 / P1 below), then the P2 plan.
+- Next: P2 brainstorm → design → plan in a new session (user, 2026-11-28), built against
+  `fixtures/trace-sample`; the P1 hardware check runs in parallel on the user's board (Monday).
+- Optional prep needing the user's `sudo apt`: `gcc-arm-none-eabi` (check R5 build has no
+  LDREX/STREX with `FBTRACE_NO_ATOMICS`), `gcc-aarch64-linux-gnu` (prebuilt drain), `clangd` (P6).
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
