@@ -14,6 +14,9 @@
 
 #define FB_NOINST __attribute__((no_instrument_function))
 
+/* FBTRACE_READER_ONLY keeps just fbtrace_ring_read (used by fbtrace-drain). */
+#ifndef FBTRACE_READER_ONLY
+
 #define RING_MAGIC 0x52544246u /* "FBTR" little-endian */
 #define FORMAT_VERSION 1u
 #define RING_HEADER 32u
@@ -319,6 +322,8 @@ FB_NOINST void fbtrace_mark_(const struct fbtrace_desc *d) {
   lib_leave(st);
 }
 
+#endif /* !FBTRACE_READER_ONLY */
+
 FB_NOINST uint32_t fbtrace_ring_read(struct fbtrace_ring *r, uint8_t *out, uint32_t max) {
   uint32_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
   uint32_t tail = r->tail, n = head - tail, mask = r->size - 1, i;
@@ -328,6 +333,7 @@ FB_NOINST uint32_t fbtrace_ring_read(struct fbtrace_ring *r, uint8_t *out, uint3
   return n;
 }
 
+#ifndef FBTRACE_READER_ONLY
 FB_NOINST void __cyg_profile_func_enter(void *fn, void *site) {
   (void)site;
   emit_call(K_ENTER, fn);
@@ -337,3 +343,4 @@ FB_NOINST void __cyg_profile_func_exit(void *fn, void *site) {
   (void)site;
   emit_call(K_EXIT, fn);
 }
+#endif /* !FBTRACE_READER_ONLY */
