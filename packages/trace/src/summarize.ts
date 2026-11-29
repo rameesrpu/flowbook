@@ -448,41 +448,72 @@ function segmentsOf(
 /**
  * Length of the last segment of a run (it has no next leader to end it): the longest prefix of
  * `list[cur..end)`, at most MAX_PERIOD items, whose shape is already in the run; a whole-segment
- * loop alone is complete by itself. 0 when nothing fits: the run ends before `cur`.
+ * loop alone is complete by itself, and joins when all its segment shapes are already in the run
+ * (a last segment never brings a new shape). 0 when nothing fits: the run ends before `cur`.
  */
-function lastLength(list: Item[], cur: number, end: number, has: (k: string) => boolean): number {
+function lastLength(
+  list: Item[],
+  cur: number,
+  end: number,
+  key: string,
+  has: (k: string) => boolean,
+): number {
   for (let len = Math.min(MAX_PERIOD, end - cur); len >= 1; len--) {
-    if (len === 1 && isGroup(list[cur]!)) return 1;
+    if (len === 1 && isGroup(list[cur]!)) {
+      const segs: Seg[] = [];
+      segmentsOf(list, cur, cur + 1, key, 1, segs);
+      return segs.every((g) => has(listKey(g.items))) ? 1 : 0;
+    }
     if (has(listKey(list.slice(cur, cur + len)))) return len;
   }
   return 0;
 }
 
+/** Occurrences of one segment shape a run needs before it folds. */
+const FOLD_REPEATS = 3;
+
 /**
  * Segment shapes of a run being scanned, fed one list piece at a time (a literal segment or a
- * group). `repeated` once some shape occurs in two pieces, or a piece is a single-segment group
- * (`[recv hA]×2`): its count is a real repeat. A multi-segment group (`[x a x b]×2`) alone is
- * not: tandem already kept that order, so its shapes count only when another piece has them too.
+ * group). `repeated` once some shape occurs FOLD_REPEATS times: a literal piece counts once, a
+ * single-segment group (`[recv hA]×3`) counts its loop count. A multi-segment group
+ * (`[x a x b]×2`) counts each of its shapes once: tandem already kept that order, so its count is
+ * no repeat across positions; its shapes need occurrences in other pieces.
  * Monotone: once set, more pieces cannot unset it.
  */
 class SegCounts {
-  /** Shape key → number of pieces it occurs in. */
+  /** Shape key → occurrences counted so far. */
   private readonly pieces = new Map<string, number>();
   readonly segs: Seg[] = [];
   repeated = false;
 
   add(segs: Seg[]): void {
-    if (segs.length === 1 && segs[0]!.count >= 2) this.repeated = true;
-    const keys = new Set(segs.map((g) => listKey(g.items)));
-    for (const k of keys) {
-      const n = (this.pieces.get(k) ?? 0) + 1;
+    const counts = new Map<string, number>();
+    if (segs.length === 1) counts.set(listKey(segs[0]!.items), segs[0]!.count);
+    else for (const g of segs) counts.set(listKey(g.items), 1);
+    for (const [k, c] of counts) {
+      const n = (this.pieces.get(k) ?? 0) + c;
       this.pieces.set(k, n);
-      if (n >= 2) this.repeated = true;
+      if (n >= FOLD_REPEATS) this.repeated = true;
     }
     this.segs.push(...segs);
   }
 
   readonly has = (k: string): boolean => this.pieces.has(k);
+
+  /**
+   * Whether a run with a subset of these pieces could still fold through its last segment at
+   * `list[cur..end)`: its shapes are fewer, so it may take a shorter literal prefix than this run
+   * did, one that already occurs FOLD_REPEATS - 1 times here. (A loop as the last segment is
+   * monotone: fewer shapes, it joins no more often.)
+   */
+  suffixMayFold(list: Item[], cur: number, end: number): boolean {
+    for (let len = Math.min(MAX_PERIOD, end - cur); len >= 1; len--) {
+      if (len === 1 && isGroup(list[cur]!)) return false;
+      const n = this.pieces.get(listKey(list.slice(cur, cur + len))) ?? 0;
+      if (n + 1 >= FOLD_REPEATS) return true;
+    }
+    return false;
+  }
 }
 
 /** A run known to fold: segments merged per shape, in first-occurrence order. */
@@ -535,7 +566,7 @@ class CycleRun {
 
 /**
  * Folds runs of segments that start at a recurring leader (an item whose function recurs within
- * MAX_PERIOD positions), when some segment shape occurs at least twice.
+ * MAX_PERIOD positions), when some segment shape occurs at least FOLD_REPEATS times.
  */
 function cycles(list: Item[]): Item[] {
   const keys = list.map(leadKey);
@@ -565,7 +596,7 @@ function cycles(list: Item[]): Item[] {
       add(cur, nb);
       cur = nb;
     }
-    const len = lastLength(list, cur, list.length, run.has);
+    const len = lastLength(list, cur, list.length, key, run.has);
     if (len > 0) add(cur, cur + len);
     cur += len;
     if (!run.repeated) {
@@ -601,7 +632,8 @@ class CyclesStage {
   private run: CycleRun | undefined;
   /**
    * Per leader key, the end of a run already scanned without a repeat: a later leader inside it
-   * starts a suffix of that run, which cannot repeat either.
+   * starts a suffix of that run, which cannot repeat either (set only when its last segment
+   * cannot make a suffix fold, see `SegCounts.suffixMayFold`).
    */
   private readonly skip = new Map<string, number>();
   private probeAt = MIN_PROBE;
@@ -657,7 +689,7 @@ class CyclesStage {
           continue;
         }
         if (!atEnd && avail < MAX_PERIOD + 1) return;
-        const len = lastLength(this.buf, this.head, this.buf.length, run.has);
+        const len = lastLength(this.buf, this.head, this.buf.length, run.key, run.has);
         if (len > 0) run.add(this.segs(0, len, run.key), len);
         this.drop(len);
         this.out.push(run.emit());
@@ -696,7 +728,9 @@ class CyclesStage {
     }
     if (!atEnd && avail < cur + MAX_PERIOD + 1) return 'wait';
     if (cur === 0) return 'none';
-    const len = lastLength(this.buf, this.head + cur, this.buf.length, counts.has);
+    const at = this.head + cur;
+    const len = lastLength(this.buf, at, this.buf.length, key, counts.has);
+    const suffixMayFold = counts.suffixMayFold(this.buf, at, this.buf.length);
     if (len > 0) counts.add(this.segs(cur, cur + len, key));
     if (counts.repeated) {
       const fold = new CycleRun(key, this.buf[this.head]!);
@@ -705,7 +739,7 @@ class CyclesStage {
       this.out.push(fold.emit());
       return 'fold';
     }
-    this.skip.set(key, this.pos + cur + len);
+    if (!suffixMayFold) this.skip.set(key, this.pos + cur + len);
     return 'none';
   }
 }

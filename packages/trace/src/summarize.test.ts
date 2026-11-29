@@ -855,20 +855,23 @@ describe('cycles', () => {
     const iter = (h: string): TraceEvent[] => [...call('disp', 'recv', 2), ...call('disp', h, 2)];
     const events = [
       enter('disp', 'dispatch_task', 1),
-      ...['hA', 'hB', 'hA', 'hB', 'hA'].flatMap(iter),
+      ...['hA', 'hB', 'hA', 'hC', 'hA', 'hB'].flatMap(iter),
       enter('disp', 'recv', 2),
     ];
     const lines = text(events);
     expect(lines).toEqual([
       'task disp',
       '  dispatch_task (open at end)',
-      '    recv … ×5, 2 variants, order not kept',
+      '    recv … ×6, 3 variants, order not kept',
       '      variant 1: ×3',
       '        recv',
       '        hA',
       '      variant 2: ×2',
       '        recv',
       '        hB',
+      '      variant 3: ×1',
+      '        recv',
+      '        hC',
       '    recv (open at end)',
     ]);
   });
@@ -929,6 +932,146 @@ describe('cycles', () => {
     ]);
   });
 
+  /** A flat list of calls under root; also checks that incremental folding agrees. */
+  const flat = (names: string[]): string[] => {
+    const events = call(
+      't',
+      'root',
+      1,
+      names.map((n) => call('t', n, 2)),
+    );
+    const lines = text(events);
+    for (const th of [1, 3, 7]) {
+      const before = setFoldThreshold(th);
+      try {
+        expect(text(events), `threshold ${th}`).toEqual(lines);
+      } finally {
+        setFoldThreshold(before);
+      }
+    }
+    return lines;
+  };
+
+  it('a shape occurring only twice does not fold', () => {
+    // Startup code: one helper called before each step, one step done twice. Folding that into
+    // `log … ×8, 7 variants` would hide the order for a single repeat.
+    const names = ['log', 'gpio', 'log', 'uart', 'log', 'spi', 'log', 'i2c'];
+    names.push('log', 'dma', 'log', 'gpio', 'log', 'eth', 'log', 'done');
+    expect(flat(names)).toEqual(['task t', '  root', ...names.map((n) => `    ${n}`)]);
+    const lock = ['lock', 'a', 'unlock', 'lock', 'b', 'unlock', 'lock', 'a', 'unlock'];
+    lock.push('lock', 'c', 'unlock');
+    expect(flat(lock)).toEqual(['task t', '  root', ...lock.map((n) => `    ${n}`)]);
+  });
+
+  it('a multi-segment loop at the end joins only with shapes already in the run', () => {
+    const names = ['recv', 'hA', 'recv', 'hA', 'recv', 'hA', 'recv', 'hB'];
+    for (let i = 0; i < 25; i++) names.push('recv', 'hC', 'recv', 'hD');
+    // [recv hC recv hD]×25 has no next leader to end it and brings new shapes: it stays out,
+    // keeping the order tandem found.
+    expect(flat(names)).toEqual([
+      'task t',
+      '  root',
+      '    recv … ×4, 2 variants, order not kept',
+      '      variant 1: ×3',
+      '        recv',
+      '        hA',
+      '      variant 2: ×1',
+      '        recv',
+      '        hB',
+      '    ×25',
+      '      recv',
+      '      hC',
+      '      recv',
+      '      hD',
+    ]);
+  });
+
+  it('a later leader folds through a shorter last segment, streaming too', () => {
+    // From the first recv the last segment is `recv z q` (2 occurrences): no fold. From the
+    // second recv that shape is unknown, so the last segment is `recv z`, its third occurrence:
+    // a fold the streaming stage must not skip as a suffix of the first scan.
+    const names = ['recv', 'z', 'q', 'recv', 'hA', 'recv', 'z', 'recv', 'hB'];
+    names.push('recv', 'z', 'recv', 'hC', 'recv', 'z', 'q');
+    expect(flat(names)).toEqual([
+      'task t',
+      '  root',
+      '    recv',
+      '    z',
+      '    q',
+      '    recv … ×6, 4 variants, order not kept',
+      '      variant 1: ×1',
+      '        recv',
+      '        hA',
+      '      variant 2: ×3',
+      '        recv',
+      '        z',
+      '      variant 3: ×1',
+      '        recv',
+      '        hB',
+      '      variant 4: ×1',
+      '        recv',
+      '        hC',
+      '    q',
+    ]);
+  });
+
+  it('a loop followed by a non-leader in one segment stays literal', () => {
+    // Inside the ×3 body, `[recv hA]×2 x` is one segment (the loop is not alone between two
+    // leaders), so its count is no repeat; the body's shapes count once (a multi-segment loop)
+    // and `recv hC` is new: nothing folds beyond tandem.
+    const it3 = ['recv', 'hA', 'recv', 'hA', 'x', 'recv', 'hB'];
+    expect(flat([...it3, ...it3, ...it3, 'recv', 'hC'])).toEqual([
+      'task t',
+      '  root',
+      '    ×3',
+      '      ×2',
+      '        recv',
+      '        hA',
+      '      x',
+      '      recv',
+      '      hB',
+      '    recv',
+      '    hC',
+    ]);
+  });
+
+  it('a loop whose body starts with a cycle', () => {
+    // hA occurs only twice per body: the body stays literal, the ×3 loop is a multi-segment
+    // loop (shapes count once) and the trailing `recv hA recv hB` alone has no third hA.
+    const body = ['recv', 'hA', 'recv', 'hB', 'recv', 'hA', 'z'];
+    expect(flat(['pre', ...body, ...body, ...body, 'recv', 'hA', 'recv', 'hB'])).toEqual([
+      'task t',
+      '  root',
+      '    pre',
+      '    ×3',
+      ...body.map((n) => `      ${n}`),
+      '    recv',
+      '    hA',
+      '    recv',
+      '    hB',
+    ]);
+    // A third hA per body: no ×3 loop of bodies survives, the whole run folds into one
+    // root-level cycle (`[recv hA]×2 z` is one literal segment, kept as a variant).
+    const body3 = ['recv', 'hA', 'recv', 'hB', 'recv', 'hA', 'recv', 'hA', 'z'];
+    expect(flat(['pre', ...body3, ...body3, ...body3, 'recv', 'hA', 'recv', 'hB'])).toEqual([
+      'task t',
+      '  root',
+      '    pre',
+      '    recv … ×11, 3 variants, order not kept',
+      '      variant 1: ×4',
+      '        recv',
+      '        hA',
+      '      variant 2: ×4',
+      '        recv',
+      '        hB',
+      '      variant 3: ×3',
+      '        ×2',
+      '          recv',
+      '          hA',
+      '        z',
+    ]);
+  });
+
   it('keeps the order tandem found', () => {
     const names = ['x', 'a', 'x', 'b', 'x', 'a', 'x', 'b'];
     const lines = text(
@@ -955,9 +1098,9 @@ describe('cycles', () => {
     const disp = (hs: string[]): TraceEvent[] => call('t', 'serve', 2, hs.map(iter));
     const lines = text(
       call('t', 'root', 1, [
-        disp(['hA', 'hB', 'hA']),
+        disp(['hA', 'hB', 'hA', 'hA']),
         disp(['hB', 'hA', 'hB', 'hB']),
-        disp(['hB', 'hA', 'hA']),
+        disp(['hB', 'hA', 'hA', 'hA', 'hB']),
       ]),
     );
     expect(lines).toEqual([
@@ -965,16 +1108,16 @@ describe('cycles', () => {
       '  root',
       '    ×3',
       '      serve',
-      '        recv … ×10 in total, 2 variants, order not kept',
-      '          variant 1: ×5 in total',
+      '        recv … ×13 in total, 2 variants, order not kept',
+      '          variant 1: ×7 in total',
       '            recv',
       '            hA',
-      '          variant 2: ×5 in total',
+      '          variant 2: ×6 in total',
       '            recv',
       '            hB',
     ]);
     const tasks = summarizeRun(
-      call('t', 'root', 1, [disp(['hA', 'hB', 'hA']), disp(['hB', 'hA', 'hB'])]),
+      call('t', 'root', 1, [disp(['hA', 'hB', 'hA', 'hA']), disp(['hB', 'hA', 'hB', 'hB'])]),
       { instances: [] },
     );
     const copy = JSON.parse(JSON.stringify(tasks)) as TaskTree[];
@@ -990,7 +1133,7 @@ describe('cycles', () => {
       call('t', 'root', 1, [
         call('t', 'serve', 2, [step('x'), step('y')]),
         call('t', 'mid', 2),
-        call('t', 'serve', 2, ['hA', 'hB', 'hA'].flatMap(iter)),
+        call('t', 'serve', 2, ['hA', 'hB', 'hA', 'hA'].flatMap(iter)),
       ]),
     );
     expect(lines).toEqual([
@@ -1006,8 +1149,8 @@ describe('cycles', () => {
       '            y',
       '    mid',
       '    serve',
-      '      step … ×3, 2 variants, order not kept',
-      '        variant 1: ×2',
+      '      step … ×4, 2 variants, order not kept',
+      '        variant 1: ×3',
       '          step',
       '          hA',
       '        variant 2: ×1',

@@ -62,20 +62,29 @@ stage after `VariantsStage` (same contract: `finish()` equals the batch result).
 - **Segment.** Starting at an item leading with F, the items up to (not including) the next item
   leading with F. At most 8 items (`MAX_PERIOD`).
 - **Whole-segment loops.** A loop from tandem whose body is exactly one segment (body[0] leads
-  with F, no other body item does) counts as `count` segments of that shape. Any other loop is an
-  ordinary item. This is what lets `[recv hA][recv hA]` folded by tandem still join the cycle, and
-  keeps `[x a x b]×2` as tandem made it.
+  with F, no other body item does) counts as `count` segments of that shape. This is what lets
+  `[recv hA][recv hA]` folded by tandem still join the cycle.
+- **Multi-segment loops.** A loop whose body leads with F and holds several segments
+  (`[x a x b]×2`) may join a run too, as its segments times its count. It supplies repeats only
+  across positions: each of its shapes counts once, so alone it never makes a run fold, and
+  `[x a x b]×2` stays as tandem made it. Any other loop is an ordinary item.
 - **Finding a run.** Scan left to right. At position i, the item is a leader candidate if the next
   item leading with the same F is at most 8 positions on. The run then grows segment by segment
   while each next leader is within 8. The **last** segment (after the final leader) has no end
   marker: it is included only if its first L items (L ≤ 8, longest first) have the shape of a
   segment already in the run; otherwise the run ends before that leader and scanning goes on from
-  it (this keeps an `(open at end)` fetch outside, as today).
-- **When a run folds.** Only when some segment shape occurs at least twice (counting whole-segment
-  loops). This is the anti-goal guard: `lock a unlock lock b unlock lock c unlock` has three
-  distinct segments, none repeated, and stays as it is. The condition is monotone (once true it
-  stays true as the run grows), so the streaming stage can hold raw items only until it holds, then
-  switch to accumulating.
+  it (this keeps an `(open at end)` fetch outside, as today). A whole- or multi-segment loop as
+  the last segment is complete by itself but passes the same check: it joins only when all its
+  segment shapes are already in the run (`recv hA ×3, recv hB, [recv hC recv hD]×25` keeps the
+  `×25` loop outside the cycle).
+- **When a run folds.** Only when some segment shape occurs at least 3 times (a whole-segment
+  loop counts its `count`, a multi-segment loop each of its shapes once). This is the anti-goal
+  guard: `lock a unlock lock b unlock lock a unlock lock c unlock` (one shape twice) stays as it
+  is, and so does startup code with one helper before each step and one step done twice
+  (`log gpio log uart log spi log i2c log dma log gpio log eth log done`): folding it into
+  `log … ×8, 7 variants` would hide the order for a single repeat. The condition is monotone (once
+  true it stays true as the run grows), so the streaming stage can hold raw items only until it
+  holds, then switch to accumulating.
 - **What it emits.** One distinct shape → a plain `loop ×n` over the segment (this subsumes a
   tandem pass after variants). Two or more → a variants item generalized to segments: each variant
   holds a list of items instead of one call; counts and values merge as today. The existing
@@ -106,12 +115,14 @@ and the internal `Item` type do not change (the mapping happens at the JSON boun
 ### 4. Fixture
 
 A third task `disp` in `fixtures/trace-sample/src/disp/` with the inline shape:
-`for(;;){ disp_recv(&m); switch (m.op) { case …: disp_on_read(); … } }` over 4 handlers, one of
-them calling a shared `disp_reply`. The app posts one message per request into the disp mailbox
-(right after `stack_post`); `op` comes from a multiplicative hash of the id (top 2 bits of
+`for(;;){ mbox_fetch(&inbox, &m); switch (m.kind) { case 0: disp_on_read(m.id); … } }` over 4
+handlers, one of them calling a shared `disp_reply` (no wrapper around the fetch: `disp_task`
+calls `mbox_fetch` directly). The app posts one message per request into the disp mailbox (right
+after `stack_post`); `kind` comes from a multiplicative hash of the id (top 2 bits of
 `id * 2654435761`), which is irregular, so tandem alone cannot fold it, but fixed, so the
-schedule and counts stay deterministic. Shutdown waits for both the stack's and disp's last
-message. `expected-summary.json`, the README and the build input lists get the new file;
+schedule and counts stay deterministic. Shutdown waits for both the stack's last callback and
+disp's last message: `app_on_done` and `app_disp_done` each set their flag and shut down when
+both are set (the check is inlined in both, no separate helper). `expected-summary.json`, the README and the build input lists get the new file;
 `ref.requests-50` is regenerated from a clean tree after committing the sources.
 
 Expected effect on the existing sections: `app` gains a `disp_post` call inside its `×50` loop;
@@ -122,8 +133,9 @@ new section. That is the one regeneration; the reference e2e test pins it.
 
 1. Approach A, leader-aligned cycles after variants. Cost: a rotated cycle when the first
    recurring call is not the iteration's first call.
-2. A run folds only if some segment shape repeats. Cost: a dispatch loop whose iterations are all
-   different (no repeat) stays long; the budget then cuts depth as today.
+2. A run folds only if some segment shape occurs at least 3 times. Cost: a dispatch loop whose
+   iterations are all different, or repeat only twice, stays long; the budget then cuts depth as
+   today.
 3. No separate tandem pass after variants: a single-shape cycle is that pass. Cost: a repeat whose
    period block does not start at its first recurring item is missed.
 4. Variants generalized to segment lists instead of a new item type; one-item case keeps today's

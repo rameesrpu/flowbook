@@ -842,6 +842,8 @@ describe('trace store commands', () => {
     walk(JSON.parse(out.join('\n')));
     expect(sigs.length).toBeGreaterThan(0);
     for (const s of sigs) expect(s.values.some((v) => Array.isArray(v))).toBe(false);
+    // `req_post id=7`, once: one summary object per argument.
+    expect(sigs[0]!.values).toEqual([{ count: 1, distinct: 1, min: 7, max: 7, values: [7] }]);
     reset();
     expect(traceShow(ctx, 'nope', { store })).toBe(1);
     expect(err[0]).toMatch(/^error: .*nope/);

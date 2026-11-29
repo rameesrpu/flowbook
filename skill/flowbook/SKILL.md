@@ -359,6 +359,12 @@ It is **generated, never hand-edited**.
   functions a test exercises, in which task, how often. Tasks (sections) are ordered by task
   name. `--json` gives per-argument value summaries on signals (count, distinct, min, max, and
   the value set when there are at most 16 distinct), not raw value lists.
+- Folded labels: `f ×n, k variants, order not kept` is n calls of the same function `f` with k
+  differing bodies. `recv … ×n, k variants, order not kept` is n iterations that each start at a
+  `recv` call and run up to the next one (`…` = "and what follows"; an inline dispatch loop), with
+  k distinct iterations, each under `variant i: ×m`; `in total` means the counts are summed over
+  an enclosing loop. Variants are listed in first-occurrence order; the exact order is only in the
+  run's imported index (raw events), not in any folded view.
 - Promote only passing, clean runs: `flowbook trace promote <run>` refuses a failed verdict,
   drops, corrupt frames, a dirty build or a commit missing from the clone unless `--force`
   (recorded in `forced`). Don't force to make a reference look current.

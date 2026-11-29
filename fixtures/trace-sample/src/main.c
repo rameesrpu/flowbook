@@ -2,7 +2,8 @@
  * trace-sample <ring-file> [ring-bytes=1048576] [wait-reader-ms=0] [requests=50]
  *
  * Maps <ring-file> as the fbtrace ring, starts the stack, app and disp tasks and
- * exits after the app's last callback. With wait-reader-ms, waits that long
+ * exits once both the stack's last callback and disp's last message are done.
+ * With wait-reader-ms, waits that long
  * for a reader (fbtrace-drain) to attach before starting. The app posts
  * <requests> requests (at least 1).
  *
