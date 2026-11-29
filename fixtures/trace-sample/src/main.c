@@ -1,7 +1,7 @@
 /*
  * trace-sample <ring-file> [ring-bytes=1048576] [wait-reader-ms=0] [requests=50]
  *
- * Maps <ring-file> as the fbtrace ring, starts the stack and app tasks and
+ * Maps <ring-file> as the fbtrace ring, starts the stack, app and disp tasks and
  * exits after the app's last callback. With wait-reader-ms, waits that long
  * for a reader (fbtrace-drain) to attach before starting. The app posts
  * <requests> requests (at least 1).
@@ -14,14 +14,17 @@
 #include <stdlib.h>
 
 #include "app/app.h"
+#include "disp/disp.h"
 #include "fbtrace.h"
 #include "port.h"
 #include "stack/stack.h"
 
 static void system_start(void) {
   stack_init();
+  disp_init();
   os_task_create("stack", stack_task);
   os_task_create("app", app_task);
+  os_task_create("disp", disp_task);
   FB_MARK(startup_done);
 }
 

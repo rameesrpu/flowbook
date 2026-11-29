@@ -14,5 +14,7 @@ extern uint32_t app_requests;
 void app_task(void);
 /* Stack callback, once per request; shuts the system down after the last. */
 void app_on_done(uint32_t id, uint32_t status);
+/* Called by the disp task after its last message; shuts down once the stack is done too. */
+void app_disp_done(void);
 
 #endif /* APP_H */
