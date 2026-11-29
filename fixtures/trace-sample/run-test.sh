@@ -7,7 +7,8 @@
 #   run-test.sh <store> <test>     test: requests-<n>, n >= 1
 #
 # Builds into ${BUILD:-<this dir>/build} first when the binary is missing or older than its
-# inputs. Relative store and BUILD paths are relative to the caller's directory. Exits 1 when the test fails (the run is still written, with verdict "fail").
+# inputs. Relative store and BUILD paths are relative to the caller's directory. Exits 1 when
+# the test fails (the run is still written, with verdict "fail").
 #
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Ramees Puzakkal

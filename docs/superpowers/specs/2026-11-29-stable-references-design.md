@@ -82,7 +82,7 @@ stage after `VariantsStage` (same contract: `finish()` equals the batch result).
   guard: `lock a unlock lock b unlock lock a unlock lock c unlock` (one shape twice) stays as it
   is, and so does startup code with one helper before each step and one step done twice
   (`log gpio log uart log spi log i2c log dma log gpio log eth log done`): folding it into
-  `log … ×8, 7 variants` would hide the order for a single repeat. The condition is monotone (once
+  a cycle would hide the order for a single repeat. The condition is monotone (once
   true it stays true as the run grows), so the streaming stage can hold raw items only until it
   holds, then switch to accumulating.
 - **What it emits.** One distinct shape → a plain `loop ×n` over the segment (this subsumes a
