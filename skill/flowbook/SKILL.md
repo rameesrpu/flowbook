@@ -356,7 +356,9 @@ It is **generated, never hand-edited**.
   into a local index; `flowbook trace runs` lists them.
 - Read a run with `flowbook trace show <run>` (`--ctx <task>`, `--depth <n>`, `--json`): the same
   folded per-task view as the reference, without writing anything. Use it to learn which
-  functions a test exercises, in which task, how often.
+  functions a test exercises, in which task, how often. Tasks (sections) are ordered by task
+  name. `--json` gives per-argument value summaries on signals (count, distinct, min, max, and
+  the value set when there are at most 16 distinct), not raw value lists.
 - Promote only passing, clean runs: `flowbook trace promote <run>` refuses a failed verdict,
   drops, corrupt frames, a dirty build or a commit missing from the clone unless `--force`
   (recorded in `forced`). Don't force to make a reference look current.

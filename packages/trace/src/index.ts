@@ -23,6 +23,7 @@ export {
   signalLabel,
   summarizeRun,
   summarizeWithBudget,
+  tasksToJson,
   toFlowRecords,
   type FnRef,
   type Item,

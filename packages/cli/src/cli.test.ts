@@ -829,6 +829,20 @@ describe('trace store commands', () => {
     expect(traceShow(ctx, 'r1', { store, depth: 1 })).toBe(0);
     expect(out).toEqual(['task main', '  app_task (+6 calls below)', '    req_post id=7']);
     reset();
+    expect(traceShow(ctx, 'r1', { store, json: true })).toBe(0);
+    const sigs: { values: unknown[] }[] = [];
+    const walk = (n: unknown): void => {
+      if (Array.isArray(n)) n.forEach(walk);
+      else if (n && typeof n === 'object') {
+        const o = n as Record<string, unknown>;
+        if (o.type === 'signal') sigs.push(o as { values: unknown[] });
+        Object.values(o).forEach(walk);
+      }
+    };
+    walk(JSON.parse(out.join('\n')));
+    expect(sigs.length).toBeGreaterThan(0);
+    for (const s of sigs) expect(s.values.some((v) => Array.isArray(v))).toBe(false);
+    reset();
     expect(traceShow(ctx, 'nope', { store })).toBe(1);
     expect(err[0]).toMatch(/^error: .*nope/);
   });

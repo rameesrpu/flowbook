@@ -182,9 +182,8 @@ function buildTrees(
     if (t.cutCalls > 0) tree.cutCalls = t.cutCalls;
     out.push(tree);
   }
-  out.sort((a, b) =>
-    a.firstUs !== b.firstUs ? a.firstUs - b.firstUs : a.ctx < b.ctx ? -1 : a.ctx > b.ctx ? 1 : 0,
-  );
+  // By name, not first activity: start order varies run to run, so it would reorder reference flows.
+  out.sort((a, b) => (a.ctx < b.ctx ? -1 : a.ctx > b.ctx ? 1 : 0));
   return { tasks: out, deepest };
 }
 // ---------------------------------------------------------------------------------------------
@@ -1314,4 +1313,46 @@ export function toFlowRecords(
   if (taskNodes[0]) flow.entry = taskNodes[0].id;
 
   return [flow, meta.reference, ...taskNodes, ...fnNodes, ...steps, ...blocks];
+}
+
+export interface ValueSummary {
+  count: number;
+  distinct: number;
+  min: number;
+  max: number;
+  /** Sorted distinct values, only when there are at most 16. */
+  values?: number[];
+}
+
+function summarizeValues(vals: number[]): ValueSummary {
+  const set = [...new Set(vals)].sort((a, b) => a - b);
+  const sum: ValueSummary = {
+    count: vals.length,
+    distinct: set.length,
+    min: set.length ? set[0]! : 0,
+    max: set.length ? set[set.length - 1]! : 0,
+  };
+  if (set.length <= 16) sum.values = set;
+  return sum;
+}
+
+function itemToJson(item: Item): unknown {
+  switch (item.type) {
+    case 'call':
+      return { ...item, children: item.children.map(itemToJson) };
+    case 'loop':
+      return { ...item, body: item.body.map(itemToJson) };
+    case 'variants':
+      return {
+        ...item,
+        variants: item.variants.map((v) => ({ ...v, items: v.items.map(itemToJson) })),
+      };
+    case 'signal':
+      return { ...item, values: item.values.map(summarizeValues) };
+  }
+}
+
+/** The task trees for `show --json`: signal values reduced to per-argument summaries. */
+export function tasksToJson(tasks: TaskTree[]): unknown {
+  return tasks.map((t) => ({ ...t, items: t.items.map(itemToJson) }));
 }
