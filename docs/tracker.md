@@ -14,11 +14,11 @@ How to use it:
 
 ## Current state (2026-11-29, session 7)
 
-- P2b (stable references) built subagent-driven on `design-3-p2b-stable-references` (not yet
-  pushed): cycle folding for inline dispatch loops, tasks ordered by name, `show --json` value
+- P2b (stable references) built subagent-driven on `design-3-p2b-stable-references`, merged
+  into `main` (`8b8e16c`) and pushed: cycle folding for inline dispatch loops, tasks ordered by name, `show --json` value
   summaries, fixture task `disp`, regenerated `ref.requests-50` (38 steps). Final review on Opus
   (Fable no longer available), one fix wave, scoped re-review. Full CI sequence green.
-- Next: push/merge P2b (user), then the P1 + P2 hardware check, then the P3 brainstorm.
+- Next: the P1 + P2 hardware check, then the P3 brainstorm.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -32,7 +32,7 @@ How to use it:
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
 - [x] Push `design-3-code-intelligence` and merge into `main` (user, 2026-11-28; `d47e1b9`).
 - [x] Push `design-3-p2-reference-flows` and merge into `main` (user, 2026-11-29; `57cdb19`).
-- [ ] Push `design-3-p2b-stable-references` and merge into `main`.
+- [x] Push `design-3-p2b-stable-references` and merge into `main` (user, 2026-11-29; `8b8e16c`).
 - [ ] P2 hardware check (list under P2 open points, plus the P2b items), with the P1 one.
 - [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
       without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
