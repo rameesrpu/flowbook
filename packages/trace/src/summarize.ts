@@ -31,12 +31,21 @@ export type Item =
   | { type: 'loop'; count: number; body: Item[] }
   | {
       type: 'variants';
+      /** The function (same-function variants) or the leader (a cycle). */
       fn: FnRef;
       count: number;
-      variants: { count: number; item: Item }[];
+      /** Set for a leader-aligned cycle, whose variants are segments (item lists). */
+      cycle?: true;
+      /** One item each for same-function variants; a segment each for a cycle. */
+      variants: Variant[];
       /** Counts were summed by a merge: totals over an enclosing loop, not per iteration. */
       total?: true;
     };
+
+export interface Variant {
+  count: number;
+  items: Item[];
+}
 
 type CallItem = Extract<Item, { type: 'call' }>;
 type SignalItem = Extract<Item, { type: 'signal' }>;
@@ -212,7 +221,7 @@ function shape(item: Item): number {
       s = `L(${item.count})[${item.body.map(shape).join(',')}]`;
       break;
     case 'variants':
-      s = `V(${fnKey(item.fn)})`;
+      s = item.cycle ? `V(${fnKey(item.fn)},cycle)` : `V(${fnKey(item.fn)})`;
       break;
   }
   const id = intern(s);
@@ -237,11 +246,19 @@ function clone(item: Item): Item {
       copy = {
         ...item,
         fn: { ...item.fn },
-        variants: item.variants.map((v) => ({ count: v.count, item: clone(v.item) })),
+        variants: item.variants.map((v) => ({ count: v.count, items: v.items.map(clone) })),
       };
       break;
   }
   return copy;
+}
+
+/** Shape key of an item list (a segment). */
+const listKey = (items: Item[]): string => items.map(shape).join(',');
+
+/** Merges `src` into `dst` item by item; both have the same shapes. */
+function mergeList(dst: Item[], src: Item[]): void {
+  dst.forEach((d, i) => merge(d, src[i]!));
 }
 
 /** Merges `src` into `dst`; both have the same shape. Signal values are concatenated. */
@@ -256,11 +273,12 @@ function merge(dst: Item, src: Item): void {
     dst.total = true;
     dst.count += src.count;
     for (const v of src.variants) {
-      const same = dst.variants.find((d) => shape(d.item) === shape(v.item));
+      const key = listKey(v.items);
+      const same = dst.variants.find((d) => listKey(d.items) === key);
       if (same) {
         same.count += v.count;
-        merge(same.item, v.item);
-      } else dst.variants.push({ count: v.count, item: clone(v.item) });
+        mergeList(same.items, v.items);
+      } else dst.variants.push({ count: v.count, items: v.items.map(clone) });
     }
   }
 }
@@ -327,16 +345,16 @@ function variants(list: Item[]): Item[] {
     if (u) while (j < list.length && units[j]?.key === u.key) j++;
     const run = units.slice(i, j) as FnUnit[];
     if (u && run.length >= 2 && new Set(run.map((r) => shape(r.call))).size >= 2) {
-      const entries: { count: number; item: Item }[] = [];
-      const byShape = new Map<number, { count: number; item: Item }>();
+      const entries: Variant[] = [];
+      const byShape = new Map<number, Variant>();
       for (const r of run) {
         const s = shape(r.call);
         const have = byShape.get(s);
         if (have) {
           have.count += r.count;
-          merge(have.item, r.call);
+          merge(have.items[0]!, r.call);
         } else {
-          const entry = { count: r.count, item: clone(r.call) };
+          const entry = { count: r.count, items: [clone(r.call)] };
           byShape.set(s, entry);
           entries.push(entry);
         }
@@ -355,9 +373,339 @@ function variants(list: Item[]): Item[] {
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Cycles: leader-aligned segments after variants (an inline dispatch loop with no call per
+// iteration: `recv hA recv hB recv hA …`).
+
+type LoopItem = Extract<Item, { type: 'loop' }>;
+
+/** A run of one segment shape: `count` occurrences of `items`. */
+interface Seg {
+  count: number;
+  items: Item[];
+}
+
+/**
+ * The function an item leads with: a call, a variants item (of the function, or a cycle's
+ * leader), a loop whose body starts with such an item.
+ */
+function leadOf(item: Item): FnRef | undefined {
+  switch (item.type) {
+    case 'call':
+    case 'variants':
+      return item.fn;
+    case 'loop':
+      return leadOf(item.body[0]!);
+    case 'signal':
+      return undefined;
+  }
+}
+
+function leadKey(item: Item): string | undefined {
+  const fn = leadOf(item);
+  return fn && fnKey(fn);
+}
+
+type GroupItem = LoopItem | Extract<Item, { type: 'variants'; cycle: true }>;
+
+/**
+ * An item that stands for whole segments of its leader: a cycle (tandem refolds loop bodies,
+ * so one can sit inside a loop), or a loop that leads with a function and is not a loop over a
+ * single call (that one is an ordinary leader, like the call itself). A loop's body cut at
+ * that function's leaders gives segments, each occurring `count` times.
+ */
+function isGroup(item: Item): item is GroupItem {
+  if (item.type === 'variants') return item.cycle === true;
+  return (
+    item.type === 'loop' &&
+    !(item.body.length === 1 && item.body[0]!.type === 'call') &&
+    leadOf(item) !== undefined
+  );
+}
+
+/** The segments of `list[a..b)`, which starts at a leader for `key`, each `mult` times. */
+function segmentsOf(
+  list: Item[],
+  a: number,
+  b: number,
+  key: string,
+  mult: number,
+  out: Seg[],
+): void {
+  const first = list[a]!;
+  if (b - a === 1 && first.type === 'variants' && first.cycle) {
+    for (const v of first.variants) out.push({ count: mult * v.count, items: v.items });
+  } else if (b - a === 1 && first.type === 'loop' && isGroup(first)) {
+    const body = first.body;
+    let from = 0;
+    for (let to = 1; to <= body.length; to++) {
+      if (to < body.length && leadKey(body[to]!) !== key) continue;
+      segmentsOf(body, from, to, key, mult * first.count, out);
+      from = to;
+    }
+  } else out.push({ count: mult, items: list.slice(a, b) });
+}
+
+/**
+ * Length of the last segment of a run (it has no next leader to end it): the longest prefix of
+ * `list[cur..end)`, at most MAX_PERIOD items, whose shape is already in the run; a whole-segment
+ * loop alone is complete by itself. 0 when nothing fits: the run ends before `cur`.
+ */
+function lastLength(list: Item[], cur: number, end: number, has: (k: string) => boolean): number {
+  for (let len = Math.min(MAX_PERIOD, end - cur); len >= 1; len--) {
+    if (len === 1 && isGroup(list[cur]!)) return 1;
+    if (has(listKey(list.slice(cur, cur + len)))) return len;
+  }
+  return 0;
+}
+
+/** Segment counts of a run being scanned; `repeated` once some shape occurs twice. */
+class SegCounts {
+  private readonly counts = new Map<string, number>();
+  readonly segs: Seg[] = [];
+  repeated = false;
+
+  add(segs: Seg[]): void {
+    for (const g of segs) {
+      const k = listKey(g.items);
+      const c = (this.counts.get(k) ?? 0) + g.count;
+      this.counts.set(k, c);
+      if (c >= 2) this.repeated = true;
+      this.segs.push(g);
+    }
+  }
+
+  readonly has = (k: string): boolean => this.counts.has(k);
+}
+
+/** A run known to fold: segments merged per shape, in first-occurrence order. */
+class CycleRun {
+  private readonly entries: Variant[] = [];
+  private readonly byKey = new Map<string, Variant>();
+  private total = 0;
+  /** List items the run covers. */
+  private size = 0;
+
+  constructor(
+    readonly key: string,
+    private readonly first: Item,
+  ) {}
+
+  readonly has = (k: string): boolean => this.byKey.has(k);
+
+  add(segs: Seg[], size: number): void {
+    this.size += size;
+    for (const g of segs) {
+      this.total += g.count;
+      const k = listKey(g.items);
+      const have = this.byKey.get(k);
+      if (have) {
+        have.count += g.count;
+        mergeList(have.items, g.items);
+      } else {
+        const entry = { count: g.count, items: g.items.map(clone) };
+        this.byKey.set(k, entry);
+        this.entries.push(entry);
+      }
+    }
+  }
+
+  /** One shape: a plain loop. Several: a cycle variants item. A single list item: itself. */
+  emit(): Item {
+    if (this.size === 1) return this.first;
+    if (this.entries.length === 1) {
+      return { type: 'loop', count: this.total, body: this.entries[0]!.items };
+    }
+    return {
+      type: 'variants',
+      fn: leadOf(this.first)!,
+      count: this.total,
+      cycle: true,
+      variants: this.entries,
+    };
+  }
+}
+
+/**
+ * Folds runs of segments that start at a recurring leader (an item whose function recurs within
+ * MAX_PERIOD positions), when some segment shape occurs at least twice.
+ */
+function cycles(list: Item[]): Item[] {
+  const keys = list.map(leadKey);
+  const out: Item[] = [];
+  let i = 0;
+  while (i < list.length) {
+    const key = keys[i];
+    const nextLeader = (from: number): number => {
+      for (let j = from + 1; j <= from + MAX_PERIOD && j < list.length; j++) {
+        if (keys[j] === key) return j;
+      }
+      return -1;
+    };
+    if (key === undefined || nextLeader(i) < 0) {
+      out.push(list[i]!);
+      i++;
+      continue;
+    }
+    const run = new SegCounts();
+    const add = (a: number, b: number): void => {
+      const segs: Seg[] = [];
+      segmentsOf(list, a, b, key, 1, segs);
+      run.add(segs);
+    };
+    let cur = i;
+    for (let nb = nextLeader(cur); nb >= 0; nb = nextLeader(cur)) {
+      add(cur, nb);
+      cur = nb;
+    }
+    const len = lastLength(list, cur, list.length, run.has);
+    if (len > 0) add(cur, cur + len);
+    cur += len;
+    if (!run.repeated) {
+      out.push(list[i]!);
+      i++;
+      continue;
+    }
+    const fold = new CycleRun(key, list[i]!);
+    fold.add(run.segs, cur - i);
+    out.push(fold.emit());
+    i = cur;
+  }
+  return out;
+}
+
+/** Undecided items the cycles stage holds before it scans again (it doubles as they grow). */
+const MIN_PROBE = 4 * (MAX_PERIOD + 1);
+
+/**
+ * The cycles pass over a stream of variants output; `finish()` gives `cycles` on the whole
+ * list. Raw items are held only until the run at the head is decided: no fold (the head item
+ * goes out), or a repeated shape (then segments are merged as they complete, holding at most
+ * MAX_PERIOD + 1 items of lookahead).
+ */
+class CyclesStage {
+  private readonly out: Item[] = [];
+  private buf: Item[] = [];
+  private keys: (string | undefined)[] = [];
+  /** Index of the head in `buf`. */
+  private head = 0;
+  /** Absolute position of the head in the stream. */
+  private pos = 0;
+  private run: CycleRun | undefined;
+  /**
+   * Per leader key, the end of a run already scanned without a repeat: a later leader inside it
+   * starts a suffix of that run, which cannot repeat either.
+   */
+  private readonly skip = new Map<string, number>();
+  private probeAt = MIN_PROBE;
+
+  push(item: Item): void {
+    this.buf.push(item);
+    this.keys.push(leadKey(item));
+    if (this.run || this.buf.length - this.head >= this.probeAt) {
+      this.pump(false);
+      this.probeAt = Math.max(MIN_PROBE, 2 * (this.buf.length - this.head));
+    }
+  }
+
+  finish(): Item[] {
+    this.pump(true);
+    return this.out;
+  }
+
+  /** Leader for `key` within MAX_PERIOD after head + `from`, relative to head; -1 if none yet. */
+  private nextLeader(from: number, key: string): number {
+    const end = Math.min(this.head + from + MAX_PERIOD, this.buf.length - 1);
+    for (let j = this.head + from + 1; j <= end; j++)
+      if (this.keys[j] === key) return j - this.head;
+    return -1;
+  }
+
+  private segs(a: number, b: number, key: string): Seg[] {
+    const out: Seg[] = [];
+    segmentsOf(this.buf, this.head + a, this.head + b, key, 1, out);
+    return out;
+  }
+
+  private drop(n: number): void {
+    this.head += n;
+    this.pos += n;
+    if (this.head > 1024 && this.head * 2 > this.buf.length) {
+      this.buf = this.buf.slice(this.head);
+      this.keys = this.keys.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  private pump(atEnd: boolean): void {
+    for (;;) {
+      const avail = this.buf.length - this.head;
+      const run = this.run;
+      if (run) {
+        // The head starts the run's next segment.
+        const nb = this.nextLeader(0, run.key);
+        if (nb >= 0) {
+          run.add(this.segs(0, nb, run.key), nb);
+          this.drop(nb);
+          continue;
+        }
+        if (!atEnd && avail < MAX_PERIOD + 1) return;
+        const len = lastLength(this.buf, this.head, this.buf.length, run.has);
+        if (len > 0) run.add(this.segs(0, len, run.key), len);
+        this.drop(len);
+        this.out.push(run.emit());
+        this.run = undefined;
+        continue;
+      }
+      if (avail === 0) return;
+      const key = this.keys[this.head];
+      if (key !== undefined && (this.skip.get(key) ?? -1) <= this.pos) {
+        const r = this.probe(key, atEnd);
+        if (r === 'wait') return;
+        if (r === 'fold') continue;
+      }
+      this.out.push(this.buf[this.head]!);
+      this.drop(1);
+    }
+  }
+
+  /** Scans the run starting at the head, as `cycles` does, without merging until it repeats. */
+  private probe(key: string, atEnd: boolean): 'wait' | 'none' | 'fold' {
+    const avail = this.buf.length - this.head;
+    const counts = new SegCounts();
+    let cur = 0;
+    for (;;) {
+      const nb = this.nextLeader(cur, key);
+      if (nb < 0) break;
+      counts.add(this.segs(cur, nb, key));
+      cur = nb;
+      if (counts.repeated) {
+        // Folds whatever follows: merge from here on.
+        this.run = new CycleRun(key, this.buf[this.head]!);
+        this.run.add(counts.segs, cur);
+        this.drop(cur);
+        return 'fold';
+      }
+    }
+    if (!atEnd && avail < cur + MAX_PERIOD + 1) return 'wait';
+    if (cur === 0) return 'none';
+    const len = lastLength(this.buf, this.head + cur, this.buf.length, counts.has);
+    if (len > 0) counts.add(this.segs(cur, cur + len, key));
+    if (counts.repeated) {
+      const fold = new CycleRun(key, this.buf[this.head]!);
+      fold.add(counts.segs, cur + len);
+      this.drop(cur + len);
+      this.out.push(fold.emit());
+      return 'fold';
+    }
+    this.skip.set(key, this.pos + cur + len);
+    return 'none';
+  }
+}
+
 /** Folds one list whose items are already folded inside. */
 function foldLevel(list: Item[]): Item[] {
-  return variants(tandem(list));
+  return cycles(variants(tandem(list)));
 }
 
 /** Unfolded items an open list may hold before it is folded incrementally. */
@@ -372,7 +720,7 @@ export function setFoldThreshold(n: number): number {
 
 /** The variants pass over a stream of tandem output; same result as `variants` on the list. */
 class VariantsStage {
-  readonly out: Item[] = [];
+  constructor(private readonly out: CyclesStage) {}
   private key: string | undefined;
   private fn: FnRef | undefined;
   /** The run so far while it has one shape (kept as is unless a second shape turns up). */
@@ -382,8 +730,8 @@ class VariantsStage {
   private acc:
     | {
         count: number;
-        entries: { count: number; item: Item }[];
-        byShape: Map<number, { count: number; item: Item }>;
+        entries: Variant[];
+        byShape: Map<number, Variant>;
       }
     | undefined;
 
@@ -423,9 +771,9 @@ class VariantsStage {
     const have = acc.byShape.get(s);
     if (have) {
       have.count += r.count;
-      merge(have.item, r.call);
+      merge(have.items[0]!, r.call);
     } else {
-      const entry = { count: r.count, item: clone(r.call) };
+      const entry = { count: r.count, items: [clone(r.call)] };
       acc.byShape.set(s, entry);
       acc.entries.push(entry);
     }
@@ -439,7 +787,7 @@ class VariantsStage {
         count: this.acc.count,
         variants: this.acc.entries,
       });
-    } else this.out.push(...this.items);
+    } else for (const item of this.items) this.out.push(item);
     this.key = undefined;
     this.fn = undefined;
     this.items = [];
@@ -466,23 +814,28 @@ interface OpenRepeat {
 class Folder {
   private pending: Item[] = [];
   private repeat: OpenRepeat | undefined;
-  private readonly stage = new VariantsStage();
+  private readonly cycles = new CyclesStage();
+  private readonly stage = new VariantsStage(this.cycles);
   private next = foldThreshold;
+  /** Set once anything went to the stages; until then `finish` folds the list in one go. */
+  private streamed = false;
 
   push(item: Item): void {
     this.pending.push(item);
     if (this.pending.length > this.next) {
+      this.streamed = true;
       this.step();
       this.next = Math.max(foldThreshold, this.pending.length * 2);
     }
   }
 
   finish(): Item[] {
+    if (!this.streamed) return foldLevel(this.pending);
     this.extendRepeat(true);
     for (const item of tandem(this.pending)) this.stage.push(item);
     this.pending = [];
     this.stage.flush();
-    return this.stage.out;
+    return this.cycles.finish();
   }
 
   private emitRepeat(): void {
@@ -671,7 +1024,7 @@ function itemSteps(item: Item): number {
     case 'loop':
       return item.body.reduce((n, c) => n + itemSteps(c), 0);
     case 'variants':
-      return item.variants.reduce((n, v) => n + itemSteps(v.item), 0);
+      return item.variants.reduce((n, v) => n + v.items.reduce((m, c) => m + itemSteps(c), 0), 0);
   }
 }
 
@@ -749,7 +1102,7 @@ type VariantsItem = Extract<Item, { type: 'variants' }>;
 /** `in total` when the counts were summed over the iterations of an enclosing loop. */
 const inTotal = (v: VariantsItem): string => (v.total ? ' in total' : '');
 const variantsLabel = (v: VariantsItem): string =>
-  `${v.fn.name} ×${v.count}${inTotal(v)}, ${v.variants.length} variants, order not kept`;
+  `${v.fn.name}${v.cycle ? ' …' : ''} ×${v.count}${inTotal(v)}, ${v.variants.length} variants, order not kept`;
 const variantLabel = (v: VariantsItem, i: number): string =>
   `variant ${i + 1}: ×${v.variants[i]!.count}${inTotal(v)}`;
 const parLabel = (ctx: string): string => `task ${ctx}`;
@@ -779,7 +1132,7 @@ export function renderText(
         lines.push(pad(level) + variantsLabel(item));
         item.variants.forEach((v, i) => {
           lines.push(pad(level + 1) + variantLabel(item, i));
-          walk(v.item, level + 2);
+          for (const c of v.items) walk(c, level + 2);
         });
         break;
     }
@@ -818,7 +1171,7 @@ function functionsInOrder(tasks: TaskTree[]): FnRef[] {
         item.body.forEach(walk);
         break;
       case 'variants':
-        item.variants.forEach((v) => walk(v.item));
+        item.variants.forEach((v) => v.items.forEach(walk));
         break;
       case 'signal':
         break;
@@ -910,7 +1263,7 @@ export function toFlowRecords(
         openBlock('loop', variantsLabel(item));
         item.variants.forEach((v, i) => {
           openBlock('loop', variantLabel(item, i));
-          emit(v.item, parent);
+          for (const c of v.items) emit(c, parent);
           closeBlock();
         });
         closeBlock();

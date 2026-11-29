@@ -411,6 +411,58 @@ function randomRun(seed: number): TraceEvent[] {
   return out;
 }
 
+/**
+ * Seeded inline-dispatch runs: `recv` then 1–4 random handlers per iteration (some with a
+ * child), occasionally a repeated identical iteration, sometimes an unclosed final call.
+ */
+function randomDispatchRun(seed: number): TraceEvent[] {
+  let state = (seed * 7919) >>> 0;
+  const r = (): number => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const out: TraceEvent[] = [];
+  let us = 0;
+  const anchor = (f: string): FnAnchor => ({ file: 'd.c', symbol: f });
+  const callEv = (ctx: string, f: string, depth: number, kids: () => void = () => {}): void => {
+    out.push({ kind: 'enter', us: us++, ctx, depth, fn: f, anchor: anchor(f) });
+    kids();
+    out.push({ kind: 'exit', us: us++, ctx, depth, fn: f, anchor: anchor(f) });
+  };
+  const pool = ['hA', 'hB', 'hC', 'hD', 'hE'].slice(0, 1 + Math.floor(r() * 4));
+  for (const ctx of ['d1', 'd2']) {
+    const nested = r() < 0.5;
+    const depth = nested ? 2 : 1;
+    if (nested)
+      out.push({ kind: 'enter', us: us++, ctx, depth: 1, fn: 'task', anchor: anchor('task') });
+    const n = 100 + Math.floor(r() * 400);
+    let last: string[] = [];
+    for (let i = 0; i < n; i++) {
+      const hs =
+        last.length && r() < 0.3
+          ? last
+          : Array.from(
+              { length: 1 + Math.floor(r() * 4) },
+              () => pool[Math.floor(r() * pool.length)]!,
+            );
+      last = hs;
+      callEv(ctx, 'recv', depth);
+      if (r() < 0.05) out.push({ kind: 'event', us: us++, ctx, event: 'msg', args: { op: i % 5 } });
+      for (const h of hs) {
+        callEv(ctx, h, depth, () => {
+          if (h === 'hA' || (h === 'hC' && r() < 0.5)) callEv(ctx, 'reply', depth + 1);
+        });
+      }
+    }
+    if (r() < 0.5)
+      out.push({ kind: 'enter', us: us++, ctx, depth, fn: 'recv', anchor: anchor('recv') });
+    else if (nested && r() < 0.5) {
+      out.push({ kind: 'exit', us: us++, ctx, depth: 1, fn: 'task', anchor: anchor('task') });
+    }
+  }
+  return out;
+}
+
 /** Folds with the given threshold (Infinity = fold each list once, at its end). */
 function withThreshold<T>(n: number, f: () => T): T {
   const before = setFoldThreshold(n);
@@ -444,20 +496,26 @@ describe('streaming', () => {
   });
 
   it('incremental folding gives the same trees as folding at the end', () => {
-    for (let seed = 1; seed <= 20; seed++) {
-      const events = randomRun(seed);
-      for (const maxDepth of [undefined, 2, 0]) {
-        const want = JSON.stringify(
-          withThreshold(Infinity, () => summarizeRun(events, { instances: [], maxDepth })),
-        );
-        for (const th of [1, 5, 32]) {
-          const got = withThreshold(th, () => summarizeRun(events, { instances: [], maxDepth }));
-          expect(JSON.stringify(got), `seed ${seed} maxDepth ${maxDepth} threshold ${th}`).toBe(
-            want,
+    const runs: [string, (seed: number) => TraceEvent[]][] = [
+      ['random', randomRun],
+      ['dispatch', randomDispatchRun],
+    ];
+    for (const [kind, run] of runs)
+      for (let seed = 1; seed <= 20; seed++) {
+        const events = run(seed);
+        for (const maxDepth of [undefined, 2, 0]) {
+          const want = JSON.stringify(
+            withThreshold(Infinity, () => summarizeRun(events, { instances: [], maxDepth })),
           );
+          for (const th of [1, 5, 32]) {
+            const got = withThreshold(th, () => summarizeRun(events, { instances: [], maxDepth }));
+            expect(
+              JSON.stringify(got),
+              `${kind} seed ${seed} maxDepth ${maxDepth} threshold ${th}`,
+            ).toBe(want);
+          }
         }
       }
-    }
   });
 
   it('reads one-shot iterators once and factories once per pass', () => {
@@ -688,11 +746,15 @@ describe('budget search', () => {
       expect(passes, `maxSteps ${maxSteps}`).toBeLessThanOrEqual(2 + Math.ceil(Math.log2(D)));
     }
   });
+});
 
-  it('known limit: inline dispatch loop without per-iteration call', () => {
+describe('cycles', () => {
+  const text = (events: TraceEvent[]): string[] =>
+    renderText(summarizeRun(events, { instances: [] }), { instances: [] });
+
+  it('folds an inline dispatch loop', () => {
     // for (;;) { recv(); switch (msg) { case A: handleA(); … } } — no wrapper function per
-    // iteration, and the handler varies with the data. Folding finds no period in the task's
-    // flat call list, so it stays long; this pins today's output, not the wanted one.
+    // iteration, and the handler varies with the data.
     let state = 12345;
     const rnd = (): number => {
       state = (state * 1664525 + 1013904223) >>> 0;
@@ -700,18 +762,204 @@ describe('budget search', () => {
     };
     const handlers = ['handleA', 'handleB', 'handleC', 'handleD'];
     const events: TraceEvent[] = [enter('disp', 'dispatch_task', 1)];
+    const want = new Map<string, number>();
     for (let i = 0; i < 2000; i++) {
       events.push(...call('disp', 'recv', 2));
       const h = handlers[Math.floor(rnd() * handlers.length)]!;
+      want.set(h, (want.get(h) ?? 0) + 1);
       events.push(...call('disp', h, 2, [call('disp', 'reply', 3)]));
     }
-    const full = summarizeRun(events, { instances: [] });
-    const fullSteps = countSteps(full);
     const { tasks, cutDepth } = summarizeWithBudget(events, { instances: [], maxSteps: 300 });
     const lines = renderText(tasks, { instances: [] });
-    expect(fullSteps).toBe(4126);
-    expect(cutDepth).toBe(1);
-    expect(countSteps(tasks)).toBe(1);
-    expect(lines).toEqual(['task disp', '  dispatch_task (open at end) (+6000 calls below)']);
+    expect(cutDepth).toBeUndefined();
+    expect(countSteps(tasks)).toBeLessThanOrEqual(20);
+    expect(lines.slice(0, 3)).toEqual([
+      'task disp',
+      '  dispatch_task (open at end)',
+      '    recv … ×2000, 4 variants, order not kept',
+    ]);
+    let sum = 0;
+    for (const h of handlers) {
+      const at = lines.indexOf(`        ${h}`);
+      expect(at, h).toBeGreaterThan(2);
+      const m = /^ {6}variant \d: ×(\d+)$/.exec(lines[at - 2]!);
+      expect(m, lines[at - 2]).not.toBeNull();
+      expect(Number(m![1]), h).toBe(want.get(h));
+      sum += Number(m![1]);
+      expect(lines[at - 1]).toBe('        recv');
+      expect(lines[at + 1]).toBe('          reply');
+    }
+    expect(sum).toBe(2000);
+    expect(lines).toHaveLength(3 + 4 * 4);
+    const recs = toFlowRecords(tasks, { test: 'disp', reference }, []);
+    expect(validate(recs)).toEqual([]);
+  });
+
+  it('does not fold distinct segments', () => {
+    const names = ['lock', 'a', 'unlock', 'lock', 'b', 'unlock', 'lock', 'c', 'unlock'];
+    const lines = text(
+      call(
+        't',
+        'root',
+        1,
+        names.map((n) => call('t', n, 2)),
+      ),
+    );
+    expect(lines).toEqual(['task t', '  root', ...names.map((n) => `    ${n}`)]);
+  });
+
+  it('single-shape cycle becomes a loop', () => {
+    const step = (f: string): TraceEvent[] => call('t', 'step', 2, [call('t', f, 3)]);
+    // No tandem repeat of period ≥ 2 on the raw list (every pattern ends in `report`, so the
+    // order must avoid squares like `[y report x]×2`); variants turns each step run into one
+    // V(step) item, so every segment is `[V(step) report]`.
+    const patterns = [
+      ['x', 'y'],
+      ['y', 'x'],
+      ['x', 'x', 'y'],
+    ];
+    const kids: TraceEvent[][] = [];
+    for (const p of [0, 1, 0, 2, 1, 0, 2, 1, 0, 2]) {
+      for (const f of patterns[p]!) kids.push(step(f));
+      kids.push(call('t', 'report', 2));
+    }
+    const lines = text(call('t', 'root', 1, kids));
+    expect(lines.slice(0, 3)).toEqual(['task t', '  root', '    ×10']);
+    expect(lines.slice(3)).toEqual([
+      '      step ×23 in total, 2 variants, order not kept',
+      '        variant 1: ×13 in total',
+      '          step',
+      '            x',
+      '        variant 2: ×10 in total',
+      '          step',
+      '            y',
+      '      report',
+    ]);
+  });
+
+  it('keeps an open-at-end leader outside the cycle', () => {
+    const iter = (h: string): TraceEvent[] => [...call('disp', 'recv', 2), ...call('disp', h, 2)];
+    const events = [
+      enter('disp', 'dispatch_task', 1),
+      ...['hA', 'hB', 'hA', 'hB', 'hA'].flatMap(iter),
+      enter('disp', 'recv', 2),
+    ];
+    const lines = text(events);
+    expect(lines).toEqual([
+      'task disp',
+      '  dispatch_task (open at end)',
+      '    recv … ×5, 2 variants, order not kept',
+      '      variant 1: ×3',
+      '        recv',
+      '        hA',
+      '      variant 2: ×2',
+      '        recv',
+      '        hB',
+      '    recv (open at end)',
+    ]);
+  });
+
+  it('a whole-segment loop joins the cycle', () => {
+    const iter = (h: string): TraceEvent[] => [...call('t', 'recv', 2), ...call('t', h, 2)];
+    // tandem makes [recv hB]×2 and [recv hA]×2; both join the cycle with their counts.
+    const lines = text(call('t', 'root', 1, ['hA', 'hB', 'hB', 'hA', 'hA'].map(iter)));
+    expect(lines).toEqual([
+      'task t',
+      '  root',
+      '    recv … ×5, 2 variants, order not kept',
+      '      variant 1: ×3',
+      '        recv',
+      '        hA',
+      '      variant 2: ×2',
+      '        recv',
+      '        hB',
+    ]);
+  });
+
+  it('keeps the order tandem found', () => {
+    const names = ['x', 'a', 'x', 'b', 'x', 'a', 'x', 'b'];
+    const lines = text(
+      call(
+        't',
+        'root',
+        1,
+        names.map((n) => call('t', n, 2)),
+      ),
+    );
+    expect(lines).toEqual([
+      'task t',
+      '  root',
+      '    ×2',
+      '      x',
+      '      a',
+      '      x',
+      '      b',
+    ]);
+  });
+
+  it('cycles merged over loop iterations are totals', () => {
+    const iter = (h: string): TraceEvent[] => [...call('t', 'recv', 3), ...call('t', h, 3)];
+    const disp = (hs: string[]): TraceEvent[] => call('t', 'serve', 2, hs.map(iter));
+    const lines = text(
+      call('t', 'root', 1, [
+        disp(['hA', 'hB', 'hA']),
+        disp(['hB', 'hA', 'hB', 'hB']),
+        disp(['hB', 'hA', 'hA']),
+      ]),
+    );
+    expect(lines).toEqual([
+      'task t',
+      '  root',
+      '    ×3',
+      '      serve',
+      '        recv … ×10 in total, 2 variants, order not kept',
+      '          variant 1: ×5 in total',
+      '            recv',
+      '            hA',
+      '          variant 2: ×5 in total',
+      '            recv',
+      '            hB',
+    ]);
+    const tasks = summarizeRun(
+      call('t', 'root', 1, [disp(['hA', 'hB', 'hA']), disp(['hB', 'hA', 'hB'])]),
+      { instances: [] },
+    );
+    const copy = JSON.parse(JSON.stringify(tasks)) as TaskTree[];
+    expect(renderText(copy, { instances: [] })).toEqual(renderText(tasks, { instances: [] }));
+    expect(validate(toFlowRecords(tasks, { test: 'c', reference }, []))).toEqual([]);
+  });
+
+  it('a cycle never merges with same-function variants of its leader', () => {
+    const step = (f: string): TraceEvent[] => call('t', 'step', 3, [call('t', f, 4)]);
+    const iter = (h: string): TraceEvent[] => [...call('t', 'step', 3), ...call('t', h, 3)];
+    // serve #1: same-function variants of step; serve #2: a cycle led by step. Different shapes.
+    const lines = text(
+      call('t', 'root', 1, [
+        call('t', 'serve', 2, [step('x'), step('y')]),
+        call('t', 'mid', 2),
+        call('t', 'serve', 2, ['hA', 'hB', 'hA'].flatMap(iter)),
+      ]),
+    );
+    expect(lines).toEqual([
+      'task t',
+      '  root',
+      '    serve',
+      '      step ×2, 2 variants, order not kept',
+      '        variant 1: ×1',
+      '          step',
+      '            x',
+      '        variant 2: ×1',
+      '          step',
+      '            y',
+      '    mid',
+      '    serve',
+      '      step … ×3, 2 variants, order not kept',
+      '        variant 1: ×2',
+      '          step',
+      '          hA',
+      '        variant 2: ×1',
+      '          step',
+      '          hB',
+    ]);
   });
 });
