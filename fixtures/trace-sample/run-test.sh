@@ -38,6 +38,10 @@ else
   sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 fi
 
+# The store path is resolved before the cd below, so a relative one means relative to the caller.
+mkdir -p "$1/runs" "$1/elf"
+store=$(cd "$1" && pwd)
+
 # Build inputs: what build.sh hashes into the build id, plus build.sh itself.
 inputs="src build.sh ../../clib/fbtrace"
 cd "$here"
@@ -46,9 +50,6 @@ if [ ! -x "$bin" ] || [ -n "$(find $inputs -newer "$bin" 2>/dev/null)" ]; then
   sh "$here/build.sh" "$build" >&2
 fi
 build_id=$(sed -n 's/.*"\(.*\)".*/\1/p' "$build/build_id.c")
-
-mkdir -p "$1/runs" "$1/elf"
-store=$(cd "$1" && pwd)
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 started=$(echo "$stamp" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3T\4:\5:\6Z/')
