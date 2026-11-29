@@ -63,6 +63,7 @@ function expectClean(capture: string): void {
   const names = summary.contexts.map((c) => c.name);
   expect(names).toContain('app');
   expect(names).toContain('stack');
+  expect(names).toContain('disp');
 
   const events = readFileSync(out, 'utf8')
     .trim()

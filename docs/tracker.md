@@ -12,16 +12,13 @@ How to use it:
   **waiting on the user**.
 - Keep entries one or two lines. Detail belongs in the design doc, the plan or the commit.
 
-## Current state (2026-11-29, session 6)
+## Current state (2026-11-29, session 7)
 
-- P2 (trace import and reference flows) built subagent-driven on `design-3-p2-reference-flows`
-  (merged into `main` and pushed, `57cdb19`): capture store + `run.json` manifests, SQLite index under `.flowbook/cache`,
-  summarizer (per-task call trees, loop folding, 300-step budget), `flowbook trace import / runs /
-show / promote`, `reference` record in the flow schema, `check` evidence warning,
-  `fixtures/trace-sample` harness + checked-in `ref.requests-50`. Final review on Fable, one fix
-  wave, scoped re-review. Full CI sequence green.
-- Next: P2 hardware check alongside the P1 one; decide fold rule for
-  inline dispatch loops (P2 open point) before the P3 brainstorm.
+- P2b (stable references) built subagent-driven on `design-3-p2b-stable-references` (not yet
+  pushed): cycle folding for inline dispatch loops, tasks ordered by name, `show --json` value
+  summaries, fixture task `disp`, regenerated `ref.requests-50` (38 steps). Final review on Opus
+  (Fable no longer available), one fix wave, scoped re-review. Full CI sequence green.
+- Next: push/merge P2b (user), then the P1 + P2 hardware check, then the P3 brainstorm.
 - Repo goes public: keep project/workflow specifics the user shares as background out of docs.
 
 ## Waiting on the user
@@ -35,7 +32,8 @@ show / promote`, `reference` record in the flow schema, `check` evidence warning
 - [x] Design 2 ruling 15 (`test` source) approved by the user (2026-11-22).
 - [x] Push `design-3-code-intelligence` and merge into `main` (user, 2026-11-28; `d47e1b9`).
 - [x] Push `design-3-p2-reference-flows` and merge into `main` (user, 2026-11-29; `57cdb19`).
-- [ ] P2 hardware check (list under P2 open points), with the P1 one.
+- [ ] Push `design-3-p2b-stable-references` and merge into `main`.
+- [ ] P2 hardware check (list under P2 open points, plus the P2b items), with the P1 one.
 - [ ] P1 hardware check on the user's board (shared-memory drain, one conformance test with and
       without tracing, `drops 0`, `ticks/record`, `--strict` decode). Record numbers only.
 - [ ] Publishing name (npm `flowbook` / `flowbook-cli` are taken) — only needed before release.
@@ -272,18 +270,69 @@ Volume (fixture, 100 k requests): 2.8 M events, 0 drops; import 29 s / 999 MB RS
 
 Open points:
 
-- [ ] **Inline dispatch loops don't fold** (`for(;;){ recv(); switch… handleX(); }` with no
-      per-iteration call): 2000 iterations → 4126 steps, budget cuts to depth 1 = one step. Pinned
-      by a known-limit test. Decide before P3 (variants over periodic blocks + a tandem pass after
-      variants). Memory is O(n) when a trace doesn't fold.
+- [x] **Inline dispatch loops don't fold** → P2b cycle folding (`5c8e409..9c7e045`): 2000
+      iterations → 13 steps, no cut. Memory is still O(n) when a trace doesn't fold.
 - [ ] Hardware check: events per conformance test; import time, RSS and index size; promote step
       count and whether loops read well on the cyclic path; unresolved function count; harness
       writes `run.json` (commits per repo, dirty, hashes) with those commits present locally.
 - [ ] Budget bisect assumes step count never shrinks as depth grows (re-review residual; no
       counterexample found). If a hardware run shows a too-shallow cut, compare with a linear scan.
 - [ ] Import memory (rule 6) once the event count is known.
-- [ ] Task order stability (M4) before P3's diff.
+- [x] Task order stability (M4) → tasks by ctx name (`a15993b`). `show --json` raw arrays (M3) →
+      value summaries (`a15993b`).
 - [ ] Deferred minors: `runs` creates the index with no store dir; refusal texts not bare codes;
       unstamped warning wording; corrupt/single-reason refusal tests; SQLite ExperimentalWarning in
       vitest output; e2e imports into the fixture's real index; `sm_set` labels lose from/to
       (machines, later).
+
+### P2b — Stable reference flows (built 2026-11-29)
+
+Design `docs/superpowers/specs/2026-11-29-stable-references-design.md`, plan
+`docs/superpowers/plans/2026-11-29-stable-references.md`. Branch `design-3-p2b-stable-references`.
+A `cycles` stage after tandem and same-function variants folds leader-aligned iterations
+(`recv … ×n, k variants, order not kept`); tasks sort by ctx name; `show --json` summarizes values.
+
+Rulings:
+
+1. Implementers don't commit; the coordinator commits per task. Task reviewer only on Task 1 (fold
+   rule); final review on Opus (user: Fable no longer available). Cost: Tasks 2, 3 unreviewed until
+   the final review (it found doc and comment drift only).
+2. Task 3 (fixture) ran parallel to the Task 1 review (disjoint files). Cost: none seen.
+3. Task 1 widened the spec: a tandem loop spanning several segments joins a cycle, and cycle items
+   lead. Fix round: such a loop supplies a repeat only when its shape also occurs at another
+   position, and as last segment it needs a matching shape. Cost: a dispatch whose repeats all sit
+   inside one tandem loop keeps tandem's form.
+4. Final review: a run folds only when some segment shape occurs **≥ 3 times** (spec said 2), so a
+   startup sequence with one repeated helper call keeps its order. Cost: a dispatch with at most
+   2 repeats of any iteration stays unfolded and the budget cuts depth as before.
+5. The stream's skip shortcut checks `suffixMayFold` (found by the fix wave: with threshold 3 a
+   suffix of a non-folding run can fold on a shorter last segment). Cost: none; linear time kept.
+6. Fixture trimmed to keep the reference under 40 steps: no `disp_recv` wrapper (`disp_task` calls
+   `mbox_fetch` directly), shutdown check inlined. Cost: the fixture's leader is shared with `stack`.
+7. Entry of a reference is the first task by name (`task.app`, not `task.main`). Cost: none known.
+8. `run-test.sh` resolved a relative store (and `BUILD`) after its `cd`, writing runs under the
+   fixture dir; fixed by the coordinator (pre-existing). Cost: none.
+9. Variant order stays first occurrence; timing-driven dispatchers can number variants (and so
+   `s`/`b` ids) differently between equivalent runs. Deferred to P3 (match by structure, or sort
+   variants by shape string). Cost: P3 must not diff ids.
+10. Parked (re-review of the fix wave): streaming is quadratic on a long run that never folds and
+    ends on a twice-seen tail (skip disabled by `suffixMayFold`). A non-folding run is at most
+    ~2 × (distinct iteration shapes) segments, so the cost is quadratic in distinct shapes, not
+    trace length (8000 distinct shapes → 22 s; tens → ms). Cost: a pathological trace with
+    thousands of structurally distinct iterations promotes slowly; bounded-skip fix described in
+    the review if a hardware run shows it.
+11. `show --json` caps the distinct set at 16; exported JSON types deferred.
+
+Volume (fixture, 100 k requests, 4 tasks): 3.85 M events, 0 drops; import 33 s / 1.26 GB RSS;
+promote 33 s / 250 MB → 39 steps. Linear against P2. Reference e2e stable over 6 repeated runs
+(it failed ~1 in 6 before, on task order).
+
+Open points:
+
+- [ ] Hardware check additions: does the cyclic path fold with no depth cut (look for
+      `… ×n, k variants` on the dispatch task, not `(+n calls below)`); task section names; how
+      many variants the dispatcher shows and whether they read as the real message types.
+- [ ] P3: variant order and ids not stable across runs with different message order (ruling 9).
+- [ ] Bounded skip for the cycles stream (ruling 10) if promote time grows on a real trace.
+- [ ] Deferred minors: `Seg` duplicates `Variant`; exported `tasksToJson` types; unnamed contexts
+      (`ctx<n>`) still sort by first-trace id.

@@ -7,7 +7,8 @@
 #   run-test.sh <store> <test>     test: requests-<n>, n >= 1
 #
 # Builds into ${BUILD:-<this dir>/build} first when the binary is missing or older than its
-# inputs. Exits 1 when the test fails (the run is still written, with verdict "fail").
+# inputs. Relative store and BUILD paths are relative to the caller's directory. Exits 1 when
+# the test fails (the run is still written, with verdict "fail").
 #
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Ramees Puzakkal
@@ -29,7 +30,12 @@ esac
 [ "$n" -ge 1 ] || usage
 
 here=$(cd "$(dirname "$0")" && pwd)
+# Resolved before the cd below, like the store: a relative BUILD is relative to the caller.
 build=${BUILD:-$here/build}
+case $build in
+  /*) ;;
+  *) build=$(pwd)/$build ;;
+esac
 bin=$build/trace-sample
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -37,6 +43,10 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 fi
+
+# The store path is resolved before the cd below, so a relative one means relative to the caller.
+mkdir -p "$1/runs" "$1/elf"
+store=$(cd "$1" && pwd)
 
 # Build inputs: what build.sh hashes into the build id, plus build.sh itself.
 inputs="src build.sh ../../clib/fbtrace"
@@ -46,9 +56,6 @@ if [ ! -x "$bin" ] || [ -n "$(find $inputs -newer "$bin" 2>/dev/null)" ]; then
   sh "$here/build.sh" "$build" >&2
 fi
 build_id=$(sed -n 's/.*"\(.*\)".*/\1/p' "$build/build_id.c")
-
-mkdir -p "$1/runs" "$1/elf"
-store=$(cd "$1" && pwd)
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 started=$(echo "$stamp" | sed 's/^\(....\)\(..\)\(..\)T\(..\)\(..\)\(..\)Z$/\1-\2-\3T\4:\5:\6Z/')

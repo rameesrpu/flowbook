@@ -25,6 +25,7 @@ import {
   refSlug,
   renderText,
   summarizeRun,
+  tasksToJson,
   summarizeWithBudget,
   toFlowRecords,
   TraceIndex,
@@ -241,7 +242,7 @@ export function traceShow(
       );
       return 1;
     }
-    if (opts.json) ctx.io.out(JSON.stringify(tasks, null, 2));
+    if (opts.json) ctx.io.out(JSON.stringify(tasksToJson(tasks), null, 2));
     else for (const line of renderText(tasks, { instances })) ctx.io.out(line);
     return 0;
   } finally {

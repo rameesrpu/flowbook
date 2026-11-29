@@ -224,7 +224,7 @@ in this order:
 - `node`s: one per task (`task.<ctx>`, no anchor, title `task <ctx>`), one per function seen
   (id from the function name, anchored when resolved, `fp`/`verified` filled as below).
   A function called from several tasks is one node, as today (one node per anchor).
-- `step`s, seq 1..N, tasks in order of first activity, each task's steps contiguous:
+- `step`s, seq 1..N, tasks in ctx-name order (first activity before P2b), each task's steps contiguous:
   `task.<ctx>` → root function (`call`); caller → callee (`call`); trace event or mark →
   self-step on its function (`signal`, label `req_post id 1–50 (50 instances), kind∈{0,1,2}` /
   `mark startup_done`).

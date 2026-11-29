@@ -9,7 +9,11 @@ A synthetic, buildable C program in the shape of a small RTOS protocol stack, in
 - `src/stack` — task `stack`: fetches requests from a mailbox (`mbox.c`), steps the connection
   state machine IDLE → CONNECTING → CONNECTED → IDLE per request (`sm.c`,
   `FB_EVENT(sm_set, from, to)`) and calls the app back.
-- `src/main.c` — starts both tasks, then `FB_MARK(startup_done)`; exits after the last callback.
+- `src/disp` — task `disp`: fetches the same requests from its own mailbox and dispatches them
+  inline (a `for (;;)` with `mbox_fetch` then a `switch`, no per-iteration wrapper function) to one of four handlers
+  chosen by a hash of the id. It tells the app when it is done; shutdown waits for both it and the
+  stack.
+- `src/main.c` — starts the tasks, then `FB_MARK(startup_done)`; exits after the last callback.
 - `src/port.c` — not instrumented: the fbtrace port hooks and a tiny "RTOS" on POSIX threads. The
   port's `lock`/`unlock` are a mutex, which is all fbtrace needs to record from several threads.
   The tasks also share one CPU (a mutex they give up only when they block), so the schedule and the
