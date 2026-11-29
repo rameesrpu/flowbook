@@ -459,23 +459,31 @@ function lastLength(list: Item[], cur: number, end: number, has: (k: string) => 
   return 0;
 }
 
-/** Segment counts of a run being scanned; `repeated` once some shape occurs twice. */
+/**
+ * Segment shapes of a run being scanned, fed one list piece at a time (a literal segment or a
+ * group). `repeated` once some shape occurs in two pieces, or a piece is a single-segment group
+ * (`[recv hA]×2`): its count is a real repeat. A multi-segment group (`[x a x b]×2`) alone is
+ * not: tandem already kept that order, so its shapes count only when another piece has them too.
+ * Monotone: once set, more pieces cannot unset it.
+ */
 class SegCounts {
-  private readonly counts = new Map<string, number>();
+  /** Shape key → number of pieces it occurs in. */
+  private readonly pieces = new Map<string, number>();
   readonly segs: Seg[] = [];
   repeated = false;
 
   add(segs: Seg[]): void {
-    for (const g of segs) {
-      const k = listKey(g.items);
-      const c = (this.counts.get(k) ?? 0) + g.count;
-      this.counts.set(k, c);
-      if (c >= 2) this.repeated = true;
-      this.segs.push(g);
+    if (segs.length === 1 && segs[0]!.count >= 2) this.repeated = true;
+    const keys = new Set(segs.map((g) => listKey(g.items)));
+    for (const k of keys) {
+      const n = (this.pieces.get(k) ?? 0) + 1;
+      this.pieces.set(k, n);
+      if (n >= 2) this.repeated = true;
     }
+    this.segs.push(...segs);
   }
 
-  readonly has = (k: string): boolean => this.counts.has(k);
+  readonly has = (k: string): boolean => this.pieces.has(k);
 }
 
 /** A run known to fold: segments merged per shape, in first-occurrence order. */

@@ -876,6 +876,45 @@ describe('cycles', () => {
     ]);
   });
 
+  it('a multi-segment loop alone supplies no repeat', () => {
+    const names = ['x', 'c', 'x', 'a', 'x', 'b', 'x', 'a', 'x', 'b'];
+    expect(
+      text(
+        call(
+          't',
+          'root',
+          1,
+          names.map((n) => call('t', n, 2)),
+        ),
+      ),
+    ).toEqual([
+      'task t',
+      '  root',
+      '    x',
+      '    c',
+      '    ×2',
+      '      x',
+      '      a',
+      '      x',
+      '      b',
+    ]);
+    const kids: TraceEvent[][] = [call('t', 'recv', 2), call('t', 'hC', 2)];
+    for (let i = 0; i < 25; i++) {
+      for (const h of ['hA', 'hB']) kids.push(call('t', 'recv', 2), call('t', h, 2));
+    }
+    expect(text(call('t', 'root', 1, kids))).toEqual([
+      'task t',
+      '  root',
+      '    recv',
+      '    hC',
+      '    ×25',
+      '      recv',
+      '      hA',
+      '      recv',
+      '      hB',
+    ]);
+  });
+
   it('keeps the order tandem found', () => {
     const names = ['x', 'a', 'x', 'b', 'x', 'a', 'x', 'b'];
     const lines = text(
